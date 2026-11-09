@@ -1,0 +1,9 @@
+.env
+databases/***
+mcsp232_env/
+dghs_imgutils***
+OCR_MODELS/**
+images/***
+HF_CACHE/***
+***__pycache__***
+test***
