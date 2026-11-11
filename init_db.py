@@ -119,6 +119,15 @@ def init_database():
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_tags_name ON tags(tag_name);"
     )
+    # -- This makes searching "Which images contain the tag 'cat'?" lightning fast
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_img_tag_map_tag ON image_tag_mapping(tag_id);"
+    )
+    
+    #-- And do the same for your local cropped detections mapping
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_det_tag_map_tag ON detection_tag_mapping(tag_id);"
+    )
 
     # Commit changes and close connection
     conn.commit()

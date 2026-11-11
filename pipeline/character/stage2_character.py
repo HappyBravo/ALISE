@@ -5,45 +5,43 @@ import json
 import os
 from PIL import Image
 from dotenv import dotenv_values
-# from huggingface_hub import login
 from imgutils.generic import multilabel_timm_predict
 
-# I AM ALREADY LOGGED-IN
-# # 1. Environment & Authentication
-# config = dotenv_values(".env")
-# hf_token = config.get('HF_TOKEN')
-# if hf_token:
-#     login(token=hf_token) # Authenticate to access the gated DeepGHS model
-
-DB_DIR = "../../databases"
-DB_PATH = os.path.join(DB_DIR, "image_pipeline.db")
 
 CHARACTER_THRES = 0.25
 TAGS_THRES = 0.2
 TOP_N_TAGS_COUNT = 20
 
-config = dotenv_values(".env")
-hf_custom_cache_dir = config.get('HF_CUSTOM_CACHE')
+def init_animetimm(model_id = None, hf_custom_cache_dir = "", 
+                   device = "cpu", 
+                   verbose = False):
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Character CAFormer Pipeline initialized. Using device: {device}")
+    if verbose : 
+        print(f"Character CAFormer Pipeline initialized. Using device: {device}")
+    
+    if not model_id : 
+        model_id = "animetimm/caformer_b36.dbv4-full" # DEFAULT MODEL FOR CHARACTERS 
 
-# 2. Initialize the PyTorch CAFormer Backbone (For Vector Extraction Only)
-# We load the model without the classifier head (num_classes=0) to get the pure visual embedding.
-MODEL_ID = "animetimm/caformer_b36.dbv4-full"
-vector_extractor = timm.create_model(
-    f"hf_hub:{MODEL_ID}", 
-    cache_dir=hf_custom_cache_dir,
-    pretrained=True, 
-    num_classes=0 
-).to(device).eval()
+    vector_extractor = timm.create_model(
+                                    f"hf_hub:{model_id}", 
+                                    cache_dir=hf_custom_cache_dir,
+                                    pretrained=True, 
+                                    num_classes=0
+                                    ).to(device).eval()
 
-# Retrieve the model's specific normalization requirements
-data_config = timm.data.resolve_model_data_config(vector_extractor)
-img_transforms = timm.data.create_transform(**data_config, is_training=False)
+    # Retrieve the model's specific normalization requirements
+    data_config = timm.data.resolve_model_data_config(vector_extractor)
+    img_transforms = timm.data.create_transform(**data_config, is_training=False)
+
+    if verbose :
+        print("model loaded...")
+
+    return vector_extractor, img_transforms
 
 
-def process_character_crop(detection_id, crop_pil, DB_Path=DB_PATH):
+def process_character_crop(detection_id, model_id,
+                           vector_extractor, img_transforms, crop_pil, 
+                           device = 'cpu', DB_Path=None, verbose = False):
     """
     Analyzes an anime/character crop using the CAFormer Danbooru model.
     Extracts explicit character names, physical traits, and the visual embedding vector.
@@ -53,12 +51,12 @@ def process_character_crop(detection_id, crop_pil, DB_Path=DB_PATH):
     # ==========================================
     # The library automatically separates the thousands of possible outputs into logical buckets
     general_tags, character_tags, rating_tags = multilabel_timm_predict(
-        image=crop_pil, 
-        repo_id=MODEL_ID, 
-        fmt=('general', 'character', 'rating'),
-        thresholds= CHARACTER_THRES,
-        use_tag_thresholds= TAGS_THRES
-    )
+                                                                    image=crop_pil, 
+                                                                    repo_id=model_id, 
+                                                                    fmt=('general', 'character', 'rating'),
+                                                                    thresholds= CHARACTER_THRES,
+                                                                    use_tag_thresholds= TAGS_THRES
+                                                                )
 
     # Convert the tag dictionaries (which contain confidence scores) into clean comma-separated strings
     # Example character_string: "hatsune miku, kagamine rin"
@@ -84,17 +82,24 @@ def process_character_crop(detection_id, crop_pil, DB_Path=DB_PATH):
     # DATABASE UPDATES
     # ==========================================
     # 1. Save Identity
+    
     final_name = character_string if character_string else "unknown character"
-    update_character_database(detection_id, final_name, "character_name", vector_list, DB_PATH=DB_Path)
+    if DB_Path:
+        update_character_database(detection_id, final_name, "character_name", vector_list, DB_PATH=DB_Path)
 
     # 2. Save Appearance Traits
-    if traits_string:
+    if traits_string and DB_Path:
         update_character_database(detection_id, traits_string, "character_appearance", None, DB_PATH=DB_Path)
 
+    if verbose :
+        print(f"Final_name : {final_name},\nTraits : {traits_string}")
     return final_name, traits_string
 
 
-def update_character_database(detection_id, label, tag_type, vector_list, DB_PATH=DB_PATH):
+def update_character_database(detection_id, label, tag_type, vector_list, DB_PATH=''):
+    if not DB_PATH:
+        raise RuntimeError("Database path (DB_Path) is not defined.")
+    
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("PRAGMA foreign_keys = ON;")
@@ -125,3 +130,35 @@ def update_character_database(detection_id, label, tag_type, vector_list, DB_PAT
 
     conn.commit()
     conn.close()
+
+# Example usage 
+if __name__ == '__main__' :
+
+    config = dotenv_values(".env") # RUN FROM PROJECT ROOT FOLDER
+    hf_custom_cache_dir = config.get('HF_CUSTOM_CACHE')
+
+    DB_DIR = "../../databases"
+    DB_PATH = os.path.join(DB_DIR, "image_pipeline.db")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model_id = "animetimm/caformer_b36.dbv4-full"
+
+    IMAGE_DIR = config.get('IMAGES')
+    SAMPLE_IMAGE = "sample12.jpg" 
+    SAMPLE_IMAGE = os.path.join('cropped', 'sample12_crop_5_automobile_con_0.53.png')
+    
+    _image_path = os.path.join(IMAGE_DIR, SAMPLE_IMAGE)
+    print(_image_path)
+
+    _image = Image.open(_image_path).convert("RGB")
+
+    vector_extrator, img_transform = init_animetimm(model_id=model_id, 
+                                                    hf_custom_cache_dir=hf_custom_cache_dir, 
+                                                    device=device, verbose=True)
+    process_character_crop(1, model_id=model_id, vector_extractor=vector_extrator
+                           , img_transforms=img_transform, 
+                           crop_pil=_image,
+                           DB_Path='',
+                           device=device,
+                           verbose=True 
+                           )

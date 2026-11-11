@@ -24,10 +24,30 @@
    import torch
    print(torch.cuda.get_device_name(0)) if torch.cuda.is_available() else "CUDA is not available. Using CPU"
    ```
+6. Install CUDA toolkit version from [here](https://developer.nvidia.com/cuda-toolkit-archive).\
+   Starting with CUDA 13.1 on Windows (and CUDA 13.4 on Linux), the NVIDIA GPU driver is no longer bundled with the CUDA Toolkit installer. 
 
-6. .env file contains 
+7. Install llama-cpp-python with GPU enabled (CUDA version 13.2)
+   ```bash
+   python -m pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu132
+   ```
+
+8. `.env` file contains 
    - HF_CUSTOM_CACHE = "./local path of HuggingFace folder"
    - OCR_CUSTOM_CACHE = "./local path of OCR models"
    - IMAGES = "./local path to images"
    - ANNOTATED_IMAGES = "./local path of annotated image"
    - CROPPED_IMAGES = "./local path of cropped images"
+
+9.  `category_mappings` file contains the categories and their description 
+---
+
+For the model selection : 
+- used The ensemble model (google/owlv2-base-patch16-ensemble) because it is noticeably better on diverse, out-of-distribution data than the purely fine-tuned one (google/owlv2-base-patch16-finetuned) - based on the findings in the [Scaling Open-Vocabulary Object Detection paper](https://arxiv.org/abs/2306.09683)
+
+---
+
+The database architecture diagam is :
+![ALICE Database diagam](./ALICE_databases_architecture.png)
+
+---

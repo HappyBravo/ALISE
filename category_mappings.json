@@ -1,0 +1,21 @@
+{
+    "a character or drawing or sketch": "character",
+    "cosplay or anime character or game character or manga" : "character",
+    "character dress up or fantasy dress or costume" : "character",
+    "a person or a portrait or a human being": "person",
+    "cosplayer" : "person",
+    "nature or plants or sky": "nature",
+    "pet animal or dog or cat or bird" : "nature",
+    "rainbow or water or river" : "nature",
+    "stars or sun or moon or planets" : "nature",
+    "night sky or day light" : "nature",
+    "road or crossing or traffic or traffic lights or street" : "city",
+    "village or house or hut or building or skyscraper" : "city",
+    "flag or country flag or country symbol" : "city",
+    "famous place or wonders of the world" : "city",
+    "an automobile or car or jet planes or aeroplane or rocket" : "automobile",
+    "racing car or sports car" : "automobile",
+    "bike or motor cycle" : "automobile",
+    "text or label or caption or banner or watermark" : "text",
+    "heading or writing" : "text"
+}
