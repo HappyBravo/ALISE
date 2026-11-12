@@ -1,21 +1,58 @@
 {
-    "a character or drawing or sketch": "character",
-    "cosplay or anime character or game character or manga" : "character",
-    "character dress up or fantasy dress or costume" : "character",
-    "a person or a portrait or a human being": "person",
-    "cosplayer" : "person",
-    "nature or plants or sky": "nature",
-    "pet animal or dog or cat or bird" : "nature",
-    "rainbow or water or river" : "nature",
-    "stars or sun or moon or planets" : "nature",
-    "night sky or day light" : "nature",
-    "road or crossing or traffic or traffic lights or street" : "city",
-    "village or house or hut or building or skyscraper" : "city",
-    "flag or country flag or country symbol" : "city",
-    "famous place or wonders of the world" : "city",
-    "an automobile or car or jet planes or aeroplane or rocket" : "automobile",
-    "racing car or sports car" : "automobile",
-    "bike or motor cycle" : "automobile",
-    "text or label or caption or banner or watermark" : "text",
-    "heading or writing" : "text"
+    "anime character or manga character or 2D drawing": "character",
+    "game character or 3D drawing" : "character",
+    "illustration of a character in alternate costume": "character",
+    "photograph of a human cosplayer or real life cosplay": "character",
+    "fantasy dress or costume" : "character",
+
+    "a person or people or a portrait or a human being": "person",
+    "photograph of a human cosplayer": "person",
+    "face of a person or face in a portrait" : "person",
+
+    "jacket or coat or sweater or hoodie" : "clothes",
+    "shirt or pants or swimsuit or party wear" : "clothes",
+    "clothing or clothes or dress or apparel": "clothes",
+
+    "tree or grass or plant or flower or bush": "nature",
+    "mountain or hill or peak or rock": "nature",
+    "cloud or sky or sunset or landscape": "nature",
+    "sun or moon or stars or planets" : "nature",
+    "rainbow or rain or water or river" : "nature",
+
+    "dog or puppy or cat or bird or pet animal": "animal",
+    "fish or duck or frog" : "animal",
+    "animal or wildlife" : "animal",
+    
+    "building or house or hut or skyscraper": "city",
+    "traffic light or street sign or crossing": "city",
+    "famous landmark or monument": "city",
+    "crosswalk or zebra crossing": "city",
+    "electric poles or street lights" : "city",
+
+    "car or automobile or jet plane or aeroplane or rocket": "vehicle",
+    "racing car or sports car or truck": "vehicle",
+    "bike or motorcycle or bicycle": "vehicle",
+
+    "text or label or caption or banner or sign": "text",
+    "watermark or heading or writing": "text",
+    "cursive text or handwriting or calligraphy": "text",
+    "text on ribbon or logo or small printed text or posters": "text",
+    "curved text or circular text or text on wheel or decal": "text",
+    "alphabets of different languages or numbers" : "text",
+
+    "laptop or phone or electronics or screen": "object",
+    "furniture or chair or desk or bed": "object",
+    "household item or daily utility": "object",
+    "flag or country flag or pennant or map": "object",
+    "shape or specific symbol or tattoo or body mark or face mark": "object",
+    "gym equipment or sports equipment or working tools" : "object",
+    "tattoo or magical mark or glowing symbol": "object",
+
+    "weapon or sword or gun or shield": "accessory",
+    "hat or glasses or mask or goggles": "accessory",
+    "bag or backpack or purse or pouch": "accessory",
+
+    "food or meal or cooked dish or dessert" : "food",
+    "beverage or drink or coffee or tea" : "food",
+    "fruits or vegetables or ingredients" : "food"
 }

@@ -45,12 +45,14 @@ def init_database():
             file_size INTEGER NOT NULL,
             date_added DATETIME DEFAULT CURRENT_TIMESTAMP,
             global_vector TEXT NOT NULL, -- Serialized JSON array of float embeddings
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (dir_id) REFERENCES directories (dir_id) ON DELETE CASCADE
         );
     """
     )
 
-    # Table 3: Detections / Bounding Boxes (Local Scope)
+    # Table 3: Detections / Bounding Boxes (Local Scope - Dual Vector)
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS detections (
@@ -59,7 +61,11 @@ def init_database():
             category TEXT NOT NULL, -- e.g., 'character', 'automobile', 'nature'
             bbox TEXT NOT NULL,     -- Stored as JSON string '[x_min, y_min, x_max, y_max]'
             confidence REAL NOT NULL,
-            local_vector TEXT NOT NULL, -- Serialized JSON array of cropped object embeddings
+            owl_vector TEXT,        -- Populated in Stage 1. Nullable in case of manual inserts.
+            caformer_vector TEXT,   -- Populated in Stage 2. Nullable for non-character categories.
+            description TEXT,        -- Description of the cropped image. Nullable 
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (image_id) REFERENCES images (image_id) ON DELETE CASCADE
         );
     """
@@ -71,7 +77,9 @@ def init_database():
         CREATE TABLE IF NOT EXISTS tags (
             tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
             tag_name TEXT NOT NULL UNIQUE,
-            tag_type TEXT -- Type of tag, e.g., 'style', 'color', 'attribute'
+            tag_type TEXT, -- Type of tag, e.g., 'style', 'color', 'attribute'
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
     """
     )
@@ -83,6 +91,9 @@ def init_database():
             image_id INTEGER NOT NULL,
             tag_id INTEGER NOT NULL,
             confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
+            is_human_verified BOOLEAN DEFAULT 0, -- 0 for AI, 1 for Human correction
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (image_id, tag_id),
             FOREIGN KEY (image_id) REFERENCES images (image_id) ON DELETE CASCADE,
             FOREIGN KEY (tag_id) REFERENCES tags (tag_id) ON DELETE CASCADE
@@ -98,12 +109,36 @@ def init_database():
             tag_id INTEGER NOT NULL,
             pipeline_src TEXT NOT NULL, -- e.g., 'character_pipeline'
             confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
+            is_human_verified BOOLEAN DEFAULT 0, -- 0 for AI, 1 for Human correction
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (detection_id, tag_id),
             FOREIGN KEY (detection_id) REFERENCES detections (detection_id) ON DELETE CASCADE,
             FOREIGN KEY (tag_id) REFERENCES tags (tag_id) ON DELETE CASCADE
         );
     """
     )
+
+    print("Creating audit triggers...")
+    tables_to_audit = [
+                        "images", 
+                        "detections", 
+                        "tags", 
+                        "image_tag_mapping", 
+                        "detection_tag_mapping"
+                    ]
+    
+    for table in tables_to_audit:
+        cursor.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS trg_update_{table}
+            AFTER UPDATE ON {table}
+            FOR EACH ROW
+            BEGIN
+                UPDATE {table} 
+                SET updated_at = CURRENT_TIMESTAMP 
+                WHERE rowid = NEW.rowid;
+            END;
+        """)
 
     # 4. Create Indexes for optimization
     print("Creating database indexes for query performance...")
