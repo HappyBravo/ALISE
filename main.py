@@ -1,32 +1,34 @@
+import torch
+from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
+from PIL import Image, ImageDraw, ImageFont
+import json
 import os
-from db_handler import DatabaseHandler
-from image_handler import ImageHandler
+import gc, sys
+from dotenv import dotenv_values
 
-class ALICE_Orchestrator:
-    def __init__(self):
-        self.db = DatabaseHandler()
-        self.vision = ImageHandler()
-        
-    def process_directory(self, dir_path):
-        self.db.cursor.execute("INSERT OR IGNORE INTO Directory (Dir_Path) VALUES (?)", (dir_path,))
-        self.db.conn.commit()
-        self.db.cursor.execute("SELECT Dir_ID FROM Directory WHERE Dir_Path = ?", (dir_path,))
-        dir_id = self.db.cursor.fetchone()[0]
+# Modular SAHI imports
+from sahi.slicing import slice_image
+from sahi.prediction import ObjectPrediction
+from sahi.postprocess.combine import NMMPostprocess,GreedyNMMPostprocess 
 
-        for filename in os.listdir(dir_path):
-            if filename.lower().endswith(('.png', '.jpg', '.jpeg')):
-                filepath = os.path.join(dir_path, filename)
-                file_size = os.path.getsize(filepath)
-                
-                print(f"ALICE is processing {filename}...")
-                
-                # Global Embedding extraction
-                global_vec, w, h, img_obj = self.vision.extract_global_vector(filepath)
-                img_id = self.db.insert_image(dir_id, filename, w, h, file_size, global_vec)
-                
-                # Local crop and detailed embedding extraction
-                detections = self.vision.detect_and_crop(img_obj)
-                for det in detections:
-                    self.db.insert_detection(img_id, det['category'], det['bbox'], det['confidence'], det['local_vector'])
-                    
-                print(f"Finished {filename} - Found {len(detections)} primary objects.")
+config = dotenv_values(".env")
+hf_custom_cache_dir = config.get('HF_CUSTOM_CACHE')
+
+# LOAD CATEGORIES 
+category_mapping_file = "./category_mappings.json"
+with open(category_mapping_file, 'r', encoding='utf-8') as file:
+    category_mapping = json.load(file)
+
+# Force local GPU execution if available
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"Using device: {device}")
+
+
+# 1. Initialize the OWLv2 Model and Processor
+MODEL_ID = "google/owlv2-base-patch16-ensemble"
+processor = AutoProcessor.from_pretrained(MODEL_ID,
+                                          cache_dir=hf_custom_cache_dir)
+
+model = AutoModelForZeroShotObjectDetection.from_pretrained(MODEL_ID,
+                                                            cache_dir=hf_custom_cache_dir).to(device)
+model.eval()

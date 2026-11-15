@@ -227,12 +227,11 @@ class PersonPipeline:
     # ------------------------------------------
     # CORE STAGE 2 PROCESSING
     # ------------------------------------------
-    def process_crop(
-        self,
-        detection_id: int,
-        person_crop_pil: Image.Image,
-        save_debug_faces: bool = False
-    ) -> List[str]:
+    def process_image(self,
+                      detection_id: int,
+                      person_crop_pil: Image.Image,
+                      save_debug_faces: bool = False
+                    ) -> List[str]:
         """
         Pads the crop to prevent edge-landmark distortion, detects faces, and matches
         512D ArcFace embeddings against the multi-pose identity gallery using Cosine Similarity.

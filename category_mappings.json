@@ -12,11 +12,13 @@
     "jacket or coat or sweater or hoodie" : "clothes",
     "shirt or pants or swimsuit or party wear" : "clothes",
     "clothing or clothes or dress or apparel": "clothes",
+    "tie or shoes or boots" : "clothes",
 
     "tree or grass or plant or flower or bush": "nature",
     "mountain or hill or peak or rock": "nature",
     "cloud or sky or sunset or landscape": "nature",
     "sun or moon or stars or planets" : "nature",
+    "shooting stars or galaxy" : "nature",
     "rainbow or rain or water or river" : "nature",
 
     "dog or puppy or cat or bird or pet animal": "animal",
@@ -32,6 +34,7 @@
     "car or automobile or jet plane or aeroplane or rocket": "vehicle",
     "racing car or sports car or truck": "vehicle",
     "bike or motorcycle or bicycle": "vehicle",
+    "boat or ship or motorboat": "vehicle",
 
     "text or label or caption or banner or sign": "text",
     "watermark or heading or writing": "text",
@@ -40,17 +43,22 @@
     "curved text or circular text or text on wheel or decal": "text",
     "alphabets of different languages or numbers" : "text",
 
-    "laptop or phone or electronics or screen": "object",
+    "laptop or phone or screen or electronics": "object",
+    "light bulb or tubelight or fan" : "object",
     "furniture or chair or desk or bed": "object",
     "household item or daily utility": "object",
     "flag or country flag or pennant or map": "object",
-    "shape or specific symbol or tattoo or body mark or face mark": "object",
+    "tattoo or mark or body mark": "object",
     "gym equipment or sports equipment or working tools" : "object",
-    "tattoo or magical mark or glowing symbol": "object",
+    "magical mark or glowing symbol or sparkles" : "object",
+    "bell or musical instrument or music" : "object",
 
     "weapon or sword or gun or shield": "accessory",
-    "hat or glasses or mask or goggles": "accessory",
+    "hat or cap or turban or crown" : "accessory",
+    "mask or goggles or specs or sunglasses": "accessory",
+    "watch or wrist watch or bangles or ring": "accessory",
     "bag or backpack or purse or pouch": "accessory",
+    "necklace or earrings" : "accessory",
 
     "food or meal or cooked dish or dessert" : "food",
     "beverage or drink or coffee or tea" : "food",

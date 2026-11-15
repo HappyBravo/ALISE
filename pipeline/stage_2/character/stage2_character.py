@@ -102,7 +102,7 @@ class CharacterPipeline:
             logger.error(f"Error releasing VRAM: {e}")
             logger.debug(traceback.format_exc())
 
-    def process_crop(self, detection_id: int, crop_pil: Image.Image) -> Tuple[str, str]:
+    def process_image(self, detection_id: int, crop_pil: Image.Image) -> Tuple[str, str]:
         """
         Analyzes an image crop to extract text tags and a visual embedding vector.
         """
@@ -110,12 +110,13 @@ class CharacterPipeline:
             raise RuntimeError("Model is not loaded. Call load_model() first.")
 
         # PASS 1: Extract Text Tags
-        general_tags, character_tags, rating_tags = multilabel_timm_predict(image=crop_pil,
-                                                                            repo_id=self.model_id,
-                                                                            fmt=('general', 'character', 'rating'),
-                                                                            thresholds=self.character_thres,
-                                                                            use_tag_thresholds=self.tags_thres
-                                                                        )
+        general_tags, character_tags, rating_tags = multilabel_timm_predict(
+                                                                    image=crop_pil,
+                                                                    repo_id=self.model_id,
+                                                                    fmt=('general', 'character', 'rating'),
+                                                                    thresholds=self.character_thres,
+                                                                    use_tag_thresholds=self.tags_thres
+                                                                )
         # Create a master lookup dictionary for all confidence scores
         tag_scores = {**general_tags, **character_tags, **rating_tags}
 

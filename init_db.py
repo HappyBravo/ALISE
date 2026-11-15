@@ -35,16 +35,14 @@ def init_database():
 
     # Table 2: Images (Global Scope)
     cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS images (
+    """
+    CREATE TABLE IF NOT EXISTS images (
             image_id INTEGER PRIMARY KEY AUTOINCREMENT,
             dir_id INTEGER NOT NULL,
             file_name TEXT NOT NULL,
-            width INTEGER NOT NULL,
-            height INTEGER NOT NULL,
-            file_size INTEGER NOT NULL,
             date_added DATETIME DEFAULT CURRENT_TIMESTAMP,
             global_vector TEXT NOT NULL, -- Serialized JSON array of float embeddings
+            metadata TEXT NOT NULL, -- Serialized JSON object for dimensions, colors, etc.
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (dir_id) REFERENCES directories (dir_id) ON DELETE CASCADE
