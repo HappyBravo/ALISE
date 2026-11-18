@@ -400,6 +400,7 @@ class OWLv2Pipeline:
                 (dir_id, file_name, metadata_str, global_vector_json)
             )
             image_id = cursor.lastrowid
+            logger.info(f"Saved {image_id} images table")
 
             # 3. Insert Detections
             for obj in objects_found:
@@ -413,6 +414,7 @@ class OWLv2Pipeline:
                     (image_id, obj["category"], bbox_json, float(obj["confidence"]), local_vector_json)
                 )
                 obj["detection_id"] = cursor.lastrowid
+                logger.info(f"Saved {image_id} : {obj["detection_id"]} in detections table")
 
         return image_id, objects_found
 

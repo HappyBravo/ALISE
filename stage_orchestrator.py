@@ -33,8 +33,8 @@ class ALICE_Orchestrator:
                  face_db_path: str,
                  face_encryption_key: str,
                  category_mapping: Dict[str, str],
-                 hf_cache_dir: str,
-                 face_crop_dir: str ,
+                 hf_cache_dir: Optional[str] = '',
+                 face_crop_dir: Optional[str] = '',
                  device: Optional[str] = 'cuda',
                  visualize: Optional[bool] = False,
                  mode: Optional[str] = 'search' # 'store'
@@ -54,7 +54,6 @@ class ALICE_Orchestrator:
             self.face_db_path = None
             self.face_encryption_key = face_encryption_key # Still needed to load existing profiles into RAM
                     
-
 
         self.category_mapping = category_mapping or {}
         self.hf_cache_dir = hf_cache_dir
@@ -80,6 +79,7 @@ class ALICE_Orchestrator:
                           bbox_merge_threshold: float = 0.25,
                           crop_dir: Optional[str] = '',
                           annotation_dir: Optional[str] = '',
+                          face_crop_dir: Optional[str] = '',
                           verbose: bool = False
                         ) -> List[Dict[str, Any]]:
         """
@@ -147,6 +147,7 @@ class ALICE_Orchestrator:
             logger.info(f"[Stage 2A] Processing {len(person_objs)} Person crop(s)...")
             temp_vault_dir = None
             active_face_db = self.face_db_path
+            active_face_crop_dir = face_crop_dir or self.face_crop_dir
 
             # In Search Mode, use a temporary copy of face_vault.db so unseen faces
             # in query images do not register permanent unknown_face_X rows in the vault
@@ -160,11 +161,11 @@ class ALICE_Orchestrator:
                                             main_db_path=active_db_path,
                                             face_db_path=active_face_db,
                                             encryption_key=self.face_encryption_key,
-                                            device="cpu",
+                                            device="cpu", # CPU recommeded to save VRAM ... onnxruntime-gpu and CUDA version conflicting during dev... 
                                             model_pack="buffalo_l",
                                             similarity_threshold=0.35,
                                             det_score_threshold=0.60,
-                                            faces_output_dir=self.face_crop_dir if store_in_db else None,
+                                            faces_output_dir=active_face_crop_dir,
                                             insightface_cache_dir=self.hf_cache_dir
                                         )
 
@@ -172,13 +173,13 @@ class ALICE_Orchestrator:
                     try:
                         # Returns List[str], e.g. ["unknown_face_12"], ["person_name"], or ["face_hidden"]
                         assigned_names: List[str] = p_pipeline.process_image(
-                            detection_id=obj["detection_id"],
-                            person_crop_pil=obj["cropped_img_obj"],
-                            save_debug_faces=self.visualize
-                        )
+                                                                            detection_id=obj["detection_id"],
+                                                                            person_crop_pil=obj["cropped_img_obj"],
+                                                                            save_debug_faces=visualize
+                                                                        )
                         obj["stage2_result"] = {
-                            "identities": assigned_names
-                        }
+                                                "identities": assigned_names
+                                                }
                         logger.info(f"   -> Detection {obj['detection_id']} (Person): {assigned_names}")
                     except Exception as e:
                         logger.error(f"   -> PersonPipeline error on {obj['detection_id']}: {e}")
@@ -296,6 +297,7 @@ class ALICE_Orchestrator:
                         image_dir: str,
                         crop_dir: str,
                         annotation_dir: str,
+                        face_crop_dir: str,
                         confidence_threshold: float = 0.15,
                         visualize: bool = False,
                         bbox_merge_threshold: float = 0.25,
@@ -304,6 +306,7 @@ class ALICE_Orchestrator:
         """Processes all images in a folder and stores detections, vectors, and tags in SQLite."""
         os.makedirs(crop_dir, exist_ok=True)
         os.makedirs(annotation_dir, exist_ok=True)
+        os.makedirs(face_crop_dir, exist_ok=True)
 
         valid_files = [
             os.path.join(image_dir, f) for f in os.listdir(image_dir)
@@ -314,15 +317,17 @@ class ALICE_Orchestrator:
             logger.warning(f"No valid images found in {image_dir}")
             return []
 
-        return self._execute_pipeline(image_paths=valid_files,
-                                      store_in_db=True,
-                                      confidence_threshold=confidence_threshold,
-                                      visualize=visualize,
-                                      bbox_merge_threshold=bbox_merge_threshold,
-                                      crop_dir=crop_dir,
-                                      annotation_dir=annotation_dir,
-                                      verbose=verbose
-                                    )
+        return self._execute_pipeline(
+                                    image_paths=valid_files,
+                                    store_in_db=True,
+                                    confidence_threshold=confidence_threshold,
+                                    visualize=visualize,
+                                    bbox_merge_threshold=bbox_merge_threshold,
+                                    crop_dir=crop_dir,
+                                    annotation_dir=annotation_dir,
+                                    face_crop_dir=face_crop_dir,
+                                    verbose=verbose
+                                )
 
     # =========================================================================
     # MODE 2: VISUAL SEARCH (IN-MEMORY EXTRACT + DUCKDB FILTER & RANK)
@@ -618,8 +623,8 @@ if __name__ == "__main__":
                                     category_mapping=category_mapping,
                                     hf_cache_dir=hf_custom_cache_dir,
                                     face_crop_dir=FACE_CROP_DIR,
-                                    mode = 'store'
-                                    
+                                    mode = 'store',
+                                    visualize=True
                                 )
 
     # Toggle between "ingest" and "search"
@@ -629,6 +634,7 @@ if __name__ == "__main__":
         orchestrator.ingest_directory(
             image_dir=IMAGE_DIR,
             crop_dir=CROP_DIR,
+            face_crop_dir=FACE_CROP_DIR,
             annotation_dir=ANNOTATION_DIR,
             confidence_threshold=0.15,
             visualize=True,
