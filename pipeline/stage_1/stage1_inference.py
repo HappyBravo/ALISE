@@ -4,12 +4,12 @@ import json
 import logging
 import sqlite3
 import traceback
+import hashlib
 from typing import Tuple, List, Dict, Optional, Any
 
 import torch
 from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 from PIL import Image, ImageDraw, ImageFont
-from dotenv import dotenv_values
 
 # Modular SAHI imports
 from sahi.slicing import slice_image
@@ -25,31 +25,36 @@ logger = logging.getLogger(__name__)
 class OWLv2Pipeline:
     """
     Stage 1 Pipeline for Open-Vocabulary Object Detection using OWLv2 and SAHI.
-    Dynamically routes images between Sliced (SAHI), Standard, and Magnified inference.
+    Dynamically routes images between Sliced (SAHI), Standard, and Magnified inference,
+    and provides SQLite persistence with SHA-256 deduplication and resume tracking.
     """
 
     def __init__(self,
-                category_mapping: Dict[str, str],
-                model_id: str = "google/owlv2-base-patch16-ensemble",
-                hf_cache_dir: Optional[str] = None,
-                db_path: Optional[str] = None,
-                device: str = 'gpu', #'cpu'
-                visualize: Optional[bool] = False,
-                mode: Optional[str] = None
-                ):
+                 category_mapping: Dict[str, str],
+                 model_id: str = "google/owlv2-base-patch16-ensemble",
+                 hf_cache_dir: Optional[str] = None,
+                 db_path: Optional[str] = None,
+                 device: str = 'cuda',
+                 visualize: Optional[bool] = False,
+                 mode: Optional[str] = None
+                 ):
         self.category_mapping = category_mapping
         self.categories = list(category_mapping.keys())
         self.unique_short_categories = list(dict.fromkeys(category_mapping.values()))
-        
+
         self.model_id = model_id
         self.hf_cache_dir = hf_cache_dir
         self.db_path = db_path
-        self.device = torch.device(device)
         self.visualize = visualize
-        
+        self.mode = mode
+
+        # Safely resolve device ('gpu' -> 'cuda', fallback to 'cpu' if unavailable)
+        target_device = 'cuda' if device in ('gpu', 'cuda') and torch.cuda.is_available() else 'cpu'
+        self.device = torch.device(target_device)
+
         self.model = None
         self.processor = None
-        
+
         logger.info(f"Initializing Stage 1 OWLv2 Pipeline on {self.device}")
         self.load_model()
 
@@ -89,90 +94,67 @@ class OWLv2Pipeline:
             logger.error(f"Error releasing VRAM: {e}")
             logger.debug(traceback.format_exc())
 
-    def _run_owlv2_pass(self, 
-                        pil_image: Image.Image, 
+    def _run_owlv2_pass(self,
+                        pil_image: Image.Image,
                         confidence_threshold: float
-                    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Runs the core OWLv2 forward pass on a single PIL image/slice."""
         if self.model is None or self.processor is None:
             raise RuntimeError("Model is not loaded. Call load_model() first.")
 
         w, h = pil_image.size
-        inputs = self.processor(images=pil_image, 
-                                text=[self.categories], 
-                                return_tensors="pt"
-                            ).to(self.device)
+        inputs = self.processor(
+            images=pil_image,
+            text=[self.categories],
+            return_tensors="pt"
+        ).to(self.device)
 
         with torch.no_grad():
             outputs = self.model(**inputs)
 
         target_sizes = torch.tensor([(h, w)]).to(self.device)
-        results = self.processor.post_process_grounded_object_detection(outputs, 
-                                                                        target_sizes=target_sizes, 
-                                                                        threshold=confidence_threshold
-                                                                    )[0]
+        results = self.processor.post_process_grounded_object_detection(
+            outputs,
+            target_sizes=target_sizes,
+            threshold=confidence_threshold
+        )[0]
 
         return (
             results["boxes"].cpu(),
             results["scores"].cpu(),
             results["labels"].cpu()
         )
-    
-    def _get_vision_embedding(self, pil_image: Image.Image) -> List[float]:
-        """
-        Extracts a 768-D visual embedding vector using OWLv2's vision backbone.
-        Bypasses the text and object detection heads for faster execution.
-        """
-        if self.model is None or self.processor is None:
-            return []
-            
-        try:
-            # We only pass the image, no text required for pure visual extraction
-            inputs = self.processor(images=pil_image, return_tensors="pt").to(self.device)
-            
-            with torch.no_grad():
-                # Access the underlying vision model directly
-                vision_outputs = self.model.owlv2.vision_model(inputs.pixel_values)
-                vector = vision_outputs.pooler_output.squeeze().cpu().tolist()
-                
-            return vector
-            
-        except Exception as e:
-            logger.debug(f"Vision vector extraction failed: {e}")
-            logger.debug(traceback.format_exc())
-            return []
 
     def process_image(self,
-                     image_path: str,
-                     crop_dir: str = "",
-                     annotation_dir: str = "",
-                     visualize: bool = False,
-                     confidence_threshold: float = 0.15,
-                     max_data_loss: float = 0.20,
-                     model_patch_dim: int = 960,
-                     overlap_ratio: float = 0.2,
-                     min_canvas_size: int = 480,
-                     bbox_merge_threshold: float = 0.4,
-                     bbox_merge_metric: str = "IOS"
-                    ) -> Tuple[Optional[int], Dict[str, Any], List[Dict[str, Any]], Optional[Image.Image]]:
+                      image_path: str,
+                      crop_dir: str = "",
+                      annotation_dir: str = "",
+                      visualize: bool = False,
+                      confidence_threshold: float = 0.15,
+                      max_data_loss: float = 0.20,
+                      model_patch_dim: int = 960,
+                      overlap_ratio: float = 0.2,
+                      min_canvas_size: int = 480,
+                      bbox_merge_threshold: float = 0.4,
+                      bbox_merge_metric: str = "IOS",
+                      auto_save: bool = False,
+                      file_hash: Optional[str] = None
+                      ) -> Tuple[Optional[int], Dict[str, Any], List[Dict[str, Any]], Optional[Image.Image]]:
         """
-        Processes an image to detect, classify, and extract bounding boxes.
-        Dynamically routes between SAHI Slicing, Standard, and Controlled Magnification.
+        Processes an image to detect, classify, and crop bounding boxes.
+        Returns: (image_id, metadata, detections, viz_img)
         """
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Missing image element at target: '{image_path}'")
 
         image = Image.open(image_path).convert("RGB")
-        image_file_name =  os.path.splitext(os.path.basename(image_path))[0]  
+        image_file_name = os.path.splitext(os.path.basename(image_path))[0]
 
         width, height = image.size
         longest_edge = max(width, height)
 
         metadata = get_visual_metadata(image_path)
         metadata['file_size'] = os.path.getsize(image_path)
-
-        image_vectors = self._get_vision_embedding(image) if self.db_path else [] # EXTRAACT VECTORS IF STORE IN DATABASE, ELSE SKIP
-        global_vector = image_vectors
 
         # Dynamic Routing
         if longest_edge > model_patch_dim:
@@ -188,12 +170,12 @@ class OWLv2Pipeline:
         # TIER 1: Massive Images -> Modular SAHI Slicing
         if strategy == "SAHI_SLICED":
             slice_result = slice_image(
-                                    image=image,
-                                    slice_height=model_patch_dim,
-                                    slice_width=model_patch_dim,
-                                    overlap_height_ratio=overlap_ratio,
-                                    overlap_width_ratio=overlap_ratio,
-                                )
+                image=image,
+                slice_height=model_patch_dim,
+                slice_width=model_patch_dim,
+                overlap_height_ratio=overlap_ratio,
+                overlap_width_ratio=overlap_ratio,
+            )
             logger.info(f"[{width}x{height}] Route: SAHI_SLICED ({len(slice_result.images)} tiles + 1 full pass)")
 
             inference_queue = [(image, 0, 0)]
@@ -215,7 +197,9 @@ class OWLv2Pipeline:
                     if s_xmax <= s_xmin or s_ymax <= s_ymin:
                         continue
 
-                    raw_predictions.append(self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width))
+                    raw_predictions.append(
+                        self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width)
+                    )
 
         # TIER 2: Tiny Images -> Controlled Magnification
         elif strategy == "CONTROLLED_MAGNIFICATION":
@@ -237,7 +221,9 @@ class OWLv2Pipeline:
                     s_xmax, s_ymax = min(float(width), xmax), min(float(height), ymax)
 
                     if s_xmax > s_xmin and s_ymax > s_ymin:
-                        raw_predictions.append(self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width))
+                        raw_predictions.append(
+                            self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width)
+                        )
 
         # TIER 3: Optimal Size Images -> Standard Inference
         elif strategy == "STANDARD":
@@ -247,20 +233,22 @@ class OWLv2Pipeline:
             for box, score, label_id in zip(boxes, scores, label_ids):
                 cat_id, clean_category = self._resolve_category(label_id.item())
                 xmin, ymin, xmax, ymax = box.tolist()
-                
+
                 s_xmin, s_ymin = max(0.0, xmin), max(0.0, ymin)
                 s_xmax, s_ymax = min(float(width), xmax), min(float(height), ymax)
 
                 if s_xmax > s_xmin and s_ymax > s_ymin:
-                    raw_predictions.append(self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width))
+                    raw_predictions.append(
+                        self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width)
+                    )
 
         # SAHI Non-Maximum Merging (NMM)
-        # Merge overlapping detections
         if len(raw_predictions) > 1:
-            postprocessor = NMMPostprocess(match_threshold=bbox_merge_threshold, 
-                                           match_metric=bbox_merge_metric, 
-                                           class_agnostic=False
-                                        )
+            postprocessor = NMMPostprocess(
+                match_threshold=bbox_merge_threshold,
+                match_metric=bbox_merge_metric,
+                class_agnostic=False
+            )
             merged_predictions = postprocessor(raw_predictions)
         else:
             merged_predictions = raw_predictions
@@ -271,11 +259,10 @@ class OWLv2Pipeline:
         draw = ImageDraw.Draw(viz_img) if visualize else None
         font = self._get_font()
 
-        # Add box to detected objects
         for idx, obj_pred in enumerate(merged_predictions):
             clean_category = obj_pred.category.name
             conf_value = float(obj_pred.score.value)
-            
+
             xmin, ymin, xmax, ymax = map(int, [
                 obj_pred.bbox.minx, obj_pred.bbox.miny, obj_pred.bbox.maxx, obj_pred.bbox.maxy
             ])
@@ -287,15 +274,12 @@ class OWLv2Pipeline:
 
             cropped_image = image.crop((xmin, ymin, xmax, ymax))
 
-            # EXTRACT LOCAL VECTOR (Cropped Object)
-            local_vector = self._get_vision_embedding(cropped_image) if self.db_path else []
-
             detections.append({
                 "category": clean_category,
                 "bbox": [xmin, ymin, xmax, ymax],
                 "confidence": conf_value,
                 "cropped_img_obj": cropped_image,
-                "owl_vector" : local_vector
+                "local_vector": []
             })
 
             if visualize:
@@ -304,83 +288,186 @@ class OWLv2Pipeline:
                 draw.rectangle([xmin, max(0, ymin - 15), xmin + 120, ymin], fill="cyan")
                 draw.text((xmin + 5, max(0, ymin - 13)), label_text, fill="black", font=font)
 
-                # save objects in a crops folder
                 if crop_dir and os.path.exists(crop_dir):
                     crop_name = f"{image_file_name}_crop_{idx}_{clean_category}_con_{conf_value:.2f}.png"
                     crop_img_path = os.path.join(crop_dir, crop_name)
                     cropped_image.save(crop_img_path)
                     logger.info(f"Saved cropped {crop_img_path}")
 
-
         if visualize and annotation_dir and os.path.exists(annotation_dir):
-            # save annotations in annotation folder
             anno_name = f"annotated_{image_file_name}.png"
             viz_path = os.path.join(annotation_dir, anno_name)
             viz_img.save(viz_path)
             logger.info(f"Saved annotated Image to {viz_path}")
 
-        
         image_id = None
-        if self.db_path : # and os.path.exists(self.db_path):
-            image_id, detections = self._save_to_database(image_path, 
-                                                          metadata=metadata, 
-                                                          global_vector=global_vector,
-                                                          objects_found=detections)
-            logger.info(f"Saved Image_ID {image_id} with {len(detections)} detections to SQLite.")
+        if auto_save and self.db_path:
+            image_id, detections = self.save_to_database(
+                db_path=self.db_path,
+                image_path=image_path,
+                metadata=metadata,
+                global_vector=[],
+                objects_found=detections,
+                file_hash=file_hash
+            )
 
         return image_id, metadata, detections, viz_img
 
-    def process_directory(self, image_dir: str, 
-                          crop_dir: str, 
-                          annotation_dir: str, 
-                          visualize: Optional[bool] = False, 
+    def process_directory(self,
+                          image_dir: str,
+                          crop_dir: str,
+                          annotation_dir: str,
+                          visualize: Optional[bool] = False,
                           **kwargs) -> None:
         """Helper to process an entire directory of images and save outputs."""
         visualize = self.visualize or visualize
 
         if crop_dir:
             os.makedirs(crop_dir, exist_ok=True)
-        
         if annotation_dir:
             os.makedirs(annotation_dir, exist_ok=True)
 
-        valid_files = [f for f in os.listdir(image_dir) if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
-        
-        for file_name in valid_files:
-            image_path = os.path.join(image_dir, file_name)
+        valid_files = sorted([
+            os.path.join(image_dir, f) for f in os.listdir(image_dir)
+            if os.path.isfile(os.path.join(image_dir, f)) and f.lower().endswith(('.jpg', '.jpeg', '.png'))
+        ])
+
+        if self.db_path:
+            pending_items, skipped = self.filter_unprocessed_files(self.db_path, valid_files)
+            logger.info(f"Stage 1 Scan: {len(valid_files)} total | {skipped} skipped | {len(pending_items)} to process")
+        else:
+            pending_items = [(p, None) for p in valid_files]
+
+        for image_path, f_hash in pending_items:
+            file_name = os.path.basename(image_path)
             logger.info(f"Processing: {file_name}")
-            
+
             try:
-                image_id, metadata, objects, viz_img = self.process_image(image_path,
-                                                                          crop_dir=crop_dir,
-                                                                          annotation_dir=annotation_dir,
-                                                                          visualize=visualize,
-                                                                          **kwargs)
-                
+                image_id, metadata, objects, viz_img = self.process_image(
+                    image_path,
+                    crop_dir=crop_dir,
+                    annotation_dir=annotation_dir,
+                    visualize=visualize,
+                    auto_save=bool(self.db_path),
+                    file_hash=f_hash,
+                    **kwargs
+                )
                 logger.info(f"Found {len(objects)} objects in {file_name}")
-               
             except Exception as e:
                 logger.error(f"Error processing {file_name}: {e}")
 
-    # Internal Helpers
-    def _save_to_database(self, 
-                          image_path: str, 
-                          metadata: Dict[str, Any], 
-                          global_vector: List,
-                          objects_found: List[Dict[str, Any]]
+    # =========================================================================
+    # HASHING, RESUME TRACKING & SQLITE PERSISTENCE
+    # =========================================================================
+    @staticmethod
+    def compute_file_hash(file_path: str, chunk_size: int = 65536) -> str:
+        """Computes a fast SHA-256 content hash for deduplication and resume tracking."""
+        sha256 = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            while chunk := f.read(chunk_size):
+                sha256.update(chunk)
+        return sha256.hexdigest()
+
+    @staticmethod
+    def ensure_tracking_schema(db_path: str) -> None:
+        """Safely adds file_hash and is_processed columns if upgrading an existing DB."""
+        with sqlite3.connect(db_path, timeout=30.0) as conn:
+            cursor = conn.cursor()
+            cursor.execute("PRAGMA table_info(images);")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+
+            if "file_hash" not in existing_cols:
+                cursor.execute("ALTER TABLE images ADD COLUMN file_hash TEXT;")
+            if "is_processed" not in existing_cols:
+                cursor.execute("ALTER TABLE images ADD COLUMN is_processed INTEGER NOT NULL DEFAULT 0;")
+
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_images_file_hash ON images(file_hash);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_images_is_processed ON images(is_processed);")
+
+    @staticmethod
+    def filter_unprocessed_files(db_path: str, file_paths: List[str]) -> Tuple[List[Tuple[str, str]], int]:
+        """
+        Checks candidate files against SQLite by SHA-256 hash:
+          - Skips files already marked is_processed = 1.
+          - Purges incomplete rows (is_processed = 0) so interrupted files re-ingest cleanly.
+        Returns: ([(file_path, file_hash), ...], skipped_count)
+        """
+        OWLv2Pipeline.ensure_tracking_schema(db_path)
+        pending: List[Tuple[str, str]] = []
+        skipped_count = 0
+        seen_batch_hashes = set()
+
+        with sqlite3.connect(db_path, timeout=30.0) as conn:
+            cursor = conn.cursor()
+            cursor.execute("PRAGMA foreign_keys = ON;")
+
+            for path in file_paths:
+                file_hash = OWLv2Pipeline.compute_file_hash(path)
+
+                # Skip duplicate copies within the same batch
+                if file_hash in seen_batch_hashes:
+                    skipped_count += 1
+                    continue
+                seen_batch_hashes.add(file_hash)
+
+                cursor.execute(
+                    "SELECT image_id, is_processed FROM images WHERE file_hash = ?",
+                    (file_hash,)
+                )
+                row = cursor.fetchone()
+
+                if row is not None:
+                    existing_id, is_processed = row
+                    if int(is_processed) == 1:
+                        skipped_count += 1
+                        continue
+
+                    # Interrupted previous run: purge partial row + cascaded detections/tags
+                    logger.warning(
+                        f"Found incomplete record (image_id={existing_id}) for '{os.path.basename(path)}'. "
+                        "Cleaning up and re-queuing..."
+                    )
+                    cursor.execute("DELETE FROM images WHERE image_id = ?", (existing_id,))
+
+                pending.append((path, file_hash))
+
+        return pending, skipped_count
+
+    @staticmethod
+    def mark_images_processed(db_path: str, image_ids: List[int]) -> None:
+        """Marks images as completely processed across all Stage 1 and Stage 2 pipelines."""
+        if not image_ids:
+            return
+        unique_ids = list(dict.fromkeys(image_ids))
+        placeholders = ", ".join(["?"] * len(unique_ids))
+        with sqlite3.connect(db_path, timeout=30.0) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"UPDATE images SET is_processed = 1 WHERE image_id IN ({placeholders})",
+                unique_ids
+            )
+        logger.info(f"Marked {len(unique_ids)} image(s) as completely processed (is_processed=1).")
+
+    @staticmethod
+    def save_to_database(db_path: str,
+                         image_path: str,
+                         metadata: Dict[str, Any],
+                         global_vector: List[float],
+                         objects_found: List[Dict[str, Any]],
+                         file_hash: Optional[str] = None
                          ) -> Tuple[int, List[Dict[str, Any]]]:
         """
-        Saves image metadata and Stage 1 detections to SQLite.
-        Injects the generated 'detection_id' into each dictionary in 'objects_found'.
+        Saves image metadata, content hash, global embedding, and Stage 1 detections
+        to SQLite with is_processed=0 (flipped to 1 once Stage 2 finishes).
         """
         dir_path = os.path.dirname(os.path.abspath(image_path))
         file_name = os.path.basename(image_path)
-        
-        metadata_str = metadata
-        if isinstance(metadata, Dict):
-            metadata_str = json.dumps(metadata)
+        resolved_hash = file_hash or OWLv2Pipeline.compute_file_hash(image_path)
 
-        with sqlite3.connect(self.db_path, timeout=30.0) as conn:
+        metadata_str = json.dumps(metadata) if isinstance(metadata, dict) else metadata
+        global_vector_json = json.dumps(global_vector if global_vector else [])
+
+        with sqlite3.connect(db_path, timeout=30.0) as conn:
             cursor = conn.cursor()
             cursor.execute("PRAGMA foreign_keys = ON;")
             cursor.execute("PRAGMA journal_mode = WAL;")
@@ -390,32 +477,33 @@ class OWLv2Pipeline:
             cursor.execute("SELECT dir_id FROM directories WHERE dir_path = ?", (dir_path,))
             dir_id = cursor.fetchone()[0]
 
-            # 2. Insert Main Image Record
-            global_vector_json = json.dumps(global_vector if global_vector else [])
+            # 2. Insert Main Image Record (provisional is_processed = 0)
             cursor.execute(
                 """
-                INSERT INTO images (dir_id, file_name, metadata, global_vector)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO images (dir_id, file_name, file_hash, metadata, global_vector, is_processed)
+                VALUES (?, ?, ?, ?, ?, 0)
                 """,
-                (dir_id, file_name, metadata_str, global_vector_json)
+                (dir_id, file_name, resolved_hash, metadata_str, global_vector_json)
             )
             image_id = cursor.lastrowid
-            logger.info(f"Saved {image_id} images table")
+            logger.info(f"Saved {image_id} in images table (is_processed=0)")
 
             # 3. Insert Detections
             for obj in objects_found:
                 bbox_json = json.dumps(obj["bbox"])
-                local_vector_json = json.dumps(obj.get("owl_vector", []))
+                local_vector_json = json.dumps(obj.get("local_vector", []))
                 cursor.execute(
                     """
-                    INSERT INTO detections (image_id, category, bbox, confidence, owl_vector)
+                    INSERT INTO detections (image_id, category, bbox, confidence, local_vector)
                     VALUES (?, ?, ?, ?, ?)
                     """,
                     (image_id, obj["category"], bbox_json, float(obj["confidence"]), local_vector_json)
                 )
+                obj["image_id"] = image_id
                 obj["detection_id"] = cursor.lastrowid
-                logger.info(f"Saved {image_id} : {obj["detection_id"]} in detections table")
+                logger.info(f"Saved {image_id} : {obj['detection_id']} in detections table")
 
+        logger.info(f"Saved Image_ID {image_id} with {len(objects_found)} detections to SQLite.")
         return image_id, objects_found
 
     def _resolve_category(self, label_id: int) -> Tuple[int, str]:
@@ -437,7 +525,6 @@ class OWLv2Pipeline:
             return ImageFont.load_default()
         except Exception:
             return None
-
 
 if __name__ == "__main__":
     # Load environment variables

@@ -4,12 +4,12 @@ import json
 import sqlite3
 import logging
 import traceback
-from typing import Tuple, Optional, List
+from typing import Tuple, Optional, List, Dict
 
 import torch
+import torch.nn.functional as F
 import timm
 from PIL import Image
-from dotenv import dotenv_values
 from imgutils.generic import multilabel_timm_predict
 
 from .classify_character_tags import classify_tags
@@ -17,36 +17,39 @@ from .classify_character_tags import classify_tags
 logging.basicConfig(level=logging.ERROR, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+
 class CharacterPipeline:
     """
-    Pipeline for analyzing anime/character crops using CAFormer Danbooru models.
-    Extracts character names, physical traits, and visual embedding vectors.
+    Stage 2 Pipeline: Analyzes anime/character crops using CAFormer Danbooru models.
+    Extracts character names, classified physical traits, and L2-normalized visual embedding vectors.
     """
-    
+
     def __init__(self,
-                model_id: str = "animetimm/caformer_b36.dbv4-full",
-                hf_cache_dir: Optional[str] = None,
-                db_path: Optional[str] = None,
-                device: str = "cpu",
-                character_thres: float = 0.25,
-                tags_thres: float = 0.2,
-                top_n_tags: int = 20
-                ):
-        self.pipline_name = "stage2_character_pipeline"
+                 model_id: str = "animetimm/caformer_b36.dbv4-full",
+                 hf_cache_dir: Optional[str] = None,
+                 db_path: Optional[str] = None,
+                 device: str = "cpu",
+                 character_thres: float = 0.25,
+                 tags_thres: float = 0.2,
+                 top_n_tags: int = 20
+                 ):
+        self.pipeline_name = "stage2_character_pipeline"
 
         self.model_id = model_id
         self.hf_cache_dir = hf_cache_dir
         self.db_path = db_path
-        self.device = torch.device(device)
-        
+
+        target_device = "cuda" if device in ("gpu", "cuda") and torch.cuda.is_available() else "cpu"
+        self.device = torch.device(target_device)
+
         self.character_thres = character_thres
         self.tags_thres = tags_thres
         self.top_n_tags = top_n_tags
-        
+
         # Initialize attributes to None so release_vram doesn't fail if called early
         self.vector_extractor = None
         self.img_transforms = None
-        
+
         logger.info(f"Initializing Character Pipeline on {self.device}")
         self.load_model()
 
@@ -64,7 +67,7 @@ class CharacterPipeline:
             data_config = timm.data.resolve_model_data_config(self.vector_extractor)
             self.img_transforms = timm.data.create_transform(**data_config, is_training=False)
             logger.info("Model and transforms loaded successfully.")
-            
+
         except Exception as e:
             logger.error(f"Failed to load model: {e}")
             self.release_vram()
@@ -73,132 +76,142 @@ class CharacterPipeline:
     def release_vram(self) -> None:
         """Safely unloads the model and clears CUDA cache to free up VRAM."""
         try:
-            logger.info("Releasing VRAM...")
-            
-            # Delete model and transforms if they exist
+            logger.info("Releasing Stage 2B Character VRAM...")
+
             if hasattr(self, "vector_extractor") and self.vector_extractor is not None:
                 del self.vector_extractor
                 self.vector_extractor = None
-                
+
             if hasattr(self, "img_transforms") and self.img_transforms is not None:
                 del self.img_transforms
                 self.img_transforms = None
 
-            # Force garbage collection
             gc.collect()
 
-            # Clear CUDA cache if applicable
             if torch.cuda.is_available():
                 try:
                     torch.cuda.empty_cache()
-                    torch.cuda.ipc_collect() # Clears memory used by multiprocessing, if any
+                    torch.cuda.ipc_collect()
                 except Exception as e:
                     logger.error(f"CUDA empty cache error: {e}")
                     logger.debug(traceback.format_exc())
-                    
-            logger.info("VRAM release complete.")
-            
+
+            logger.info("Stage 2B Character VRAM release complete.")
+
         except Exception as e:
             logger.error(f"Error releasing VRAM: {e}")
             logger.debug(traceback.format_exc())
 
-    def process_image(self, detection_id: int, crop_pil: Image.Image) -> Tuple[str, str]:
+    def process_image(self,
+                      detection_id: int,
+                      crop_pil: Image.Image
+                      ) -> Tuple[List[str], Dict[str, List[str]], List[float]]:
         """
-        Analyzes an image crop to extract text tags and a visual embedding vector.
+        Analyzes a character crop to extract character names, classified Danbooru tags,
+        and an L2-normalized CAFormer visual embedding vector.
+        Returns: (character_names, classified_tags_dict, caformer_vector)
         """
-        if self.vector_extractor is None:
+        if self.vector_extractor is None or self.img_transforms is None:
             raise RuntimeError("Model is not loaded. Call load_model() first.")
 
-        # PASS 1: Extract Text Tags
+        crop_rgb = crop_pil.convert("RGB")
+
+        # PASS 1: Extract Danbooru Tags
         general_tags, character_tags, rating_tags = multilabel_timm_predict(
-                                                                    image=crop_pil,
-                                                                    repo_id=self.model_id,
-                                                                    fmt=('general', 'character', 'rating'),
-                                                                    thresholds=self.character_thres,
-                                                                    use_tag_thresholds=self.tags_thres
-                                                                )
-        # Create a master lookup dictionary for all confidence scores
-        tag_scores = {**general_tags, **character_tags, **rating_tags}
+            image=crop_rgb,
+            repo_id=self.model_id,
+            fmt=('general', 'character', 'rating'),
+            thresholds=self.character_thres,
+            use_tag_thresholds=self.tags_thres
+        )
 
-        # print(general_tags)
-        # print(character_tags)
-        # print(rating_tags)
+        # Clamped confidence lookup map to satisfy SQLite CHECK(0.0 <= confidence <= 1.0)
+        tag_scores: Dict[str, float] = {
+            tag: round(float(max(0.0, min(1.0, score))), 4)
+            for tag, score in {**general_tags, **character_tags, **rating_tags}.items()
+        }
 
-        character_names = [tag for tag in character_tags.keys()]
-        final_names = character_names if character_names else [f"unknown_character_{detection_id}"] # Append the specific detection_id if no known character is found
+        # Sort character and general tags by confidence descending
+        character_names = [
+            tag for tag, _ in sorted(character_tags.items(), key=lambda x: x[1], reverse=True)
+        ]
 
-        top_general = list(general_tags.keys())[:self.top_n_tags]
+        # Only generate unknown_character_{id} placeholder when persisting to DB for HITL
+        if character_names:
+            final_names = character_names
+        elif self.db_path:
+            final_names = [f"unknown_character_{detection_id}"]
+        else:
+            final_names = []
+
+        top_general = [
+            tag for tag, _ in sorted(general_tags.items(), key=lambda x: x[1], reverse=True)[:self.top_n_tags]
+        ]
         classified_tags_dict, unclassified_tags_list = classify_tags(top_general)
-
-        # Cast back to a standard dictionary to remove the defaultdict wrapper
         classified_tags_dict = dict(classified_tags_dict)
-        
-        # Merge unclassified back under an 'Other' or 'Unclassified' key if you want them saved
+
         if unclassified_tags_list:
             classified_tags_dict['Unclassified'] = unclassified_tags_list
 
-        if list(rating_tags.keys())[:1]:
-            classified_tags_dict['rating'] = list(rating_tags.keys())[:1]
+        if rating_tags:
+            top_rating = max(rating_tags.items(), key=lambda x: x[1])[0]
+            classified_tags_dict['rating'] = [top_rating]
 
-        # PASS 2: Extract Visual Embedding Vector
+        # PASS 2: Extract L2-Normalized Visual Embedding Vector
         with torch.no_grad():
-            input_tensor = self.img_transforms(crop_pil).unsqueeze(0).to(self.device)
+            input_tensor = self.img_transforms(crop_rgb).unsqueeze(0).to(self.device)
             embedding = self.vector_extractor(input_tensor)
-            vector_list = embedding.squeeze().cpu().tolist()
+            embedding = F.normalize(embedding, p=2, dim=-1)
+            vector_list = embedding.squeeze(0).cpu().tolist()
 
-        # PASS 3: Update Database
+        # PASS 3: Persist to SQLite in a single transaction (Store Mode only)
         if self.db_path:
-            # Instead of a flat string, you can now iterate through your classified dict
-            # This allows ALICE to map 'tag_type' precisely!
-            for category, tags_in_cat in classified_tags_dict.items():
-                for tag in tags_in_cat:
-                    # Fetch the real confidence score from the master dictionary
-                    real_confidence = tag_scores.get(tag, 1.0)
-                    self.save_character_data(detection_id=detection_id,
-                                             character_names=final_names,
-                                             classified_tags=classified_tags_dict,
-                                             caformer_vector=vector_list,
-                                             confidence=real_confidence  # Pass real confidence
-                                             )
-        logger.info(f"Detection {detection_id} processed. Name: '{final_names}', Tags : {classified_tags_dict}")
-        return final_names, classified_tags_dict
+            self.save_character_data(
+                detection_id=detection_id,
+                character_names=final_names,
+                classified_tags=classified_tags_dict,
+                caformer_vector=vector_list,
+                tag_scores=tag_scores
+            )
 
-    def _get_or_create_tag(self, 
-                           cursor: sqlite3.Cursor, 
-                           tag_name: str, 
+        logger.info(f"Detection {detection_id} processed. Names: {final_names}, Tags: {classified_tags_dict}")
+        return final_names, classified_tags_dict, vector_list
+
+    def _get_or_create_tag(self,
+                           cursor: sqlite3.Cursor,
+                           tag_name: str,
                            tag_type: str) -> int:
-        """
-        Helper function: Inserts a tag if it doesn't exist, and returns its tag_id.
-        """
-        # Insert the tag (ignores if tag_name already exists due to UNIQUE constraint)
+        """Inserts a tag if it doesn't exist and returns its tag_id."""
         cursor.execute(
             "INSERT OR IGNORE INTO tags (tag_name, tag_type) VALUES (?, ?)",
             (tag_name, tag_type)
         )
-        
-        # Fetch the tag_id (whether it was just inserted or already existed)
         cursor.execute("SELECT tag_id FROM tags WHERE tag_name = ?", (tag_name,))
         result = cursor.fetchone()
-        
+
         if not result:
             raise RuntimeError(f"Database error: Could not retrieve tag_id for {tag_name}")
-            
+
         return result[0]
-    
-    def save_character_data(self, 
-                            detection_id: int, 
-                            character_names: List[str],  # Changed from str to List[str]
-                            classified_tags: dict, 
+
+    def save_character_data(self,
+                            detection_id: int,
+                            character_names: List[str],
+                            classified_tags: Dict[str, List[str]],
                             caformer_vector: Optional[List[float]],
-                            confidence: float = 1.0
-                        ) -> None:
+                            tag_scores: Optional[Dict[str, float]] = None,
+                            default_confidence: float = 1.0
+                            ) -> None:
         """
-        Saves the complete Stage 2 character data for a given crop in a single transaction.
+        Saves the complete Stage 2 character data for a given crop in a single ACID transaction,
+        storing the true per-tag confidence score for every character name and trait tag.
         """
         if not self.db_path:
             return
 
-        with sqlite3.connect(self.db_path) as conn:
+        scores = tag_scores or {}
+
+        with sqlite3.connect(self.db_path, timeout=30.0) as conn:
             cursor = conn.cursor()
             cursor.execute("PRAGMA foreign_keys = ON;")
 
@@ -212,71 +225,33 @@ class CharacterPipeline:
 
             mappings_to_insert = []
 
-            # 2. Process Character Identity Tags (Fix: Loop through the list)
+            # 2. Process Character Identity Tags
             for name in character_names:
                 char_tag_id = self._get_or_create_tag(cursor, name, "character_name")
+                conf = scores.get(name, default_confidence)
                 mappings_to_insert.append(
-                    (detection_id, char_tag_id, self.pipline_name, confidence)
+                    (detection_id, char_tag_id, self.pipeline_name, conf)
                 )
 
-            # 3. Process all Classified Appearance Tags
+            # 3. Process Classified Appearance & Rating Tags
             for category, tags in classified_tags.items():
                 for tag in tags:
                     tag_id = self._get_or_create_tag(cursor, tag, category)
+                    conf = scores.get(tag, default_confidence)
                     mappings_to_insert.append(
-                        (detection_id, tag_id, self.pipline_name, confidence)
+                        (detection_id, tag_id, self.pipeline_name, conf)
                     )
 
             # 4. Batch Insert
             if mappings_to_insert:
                 cursor.executemany(
                     """
-                    INSERT OR REPLACE INTO detection_tag_mapping 
-                    (detection_id, tag_id, pipeline_src, confidence) 
+                    INSERT OR REPLACE INTO detection_tag_mapping
+                    (detection_id, tag_id, pipeline_src, confidence)
                     VALUES (?, ?, ?, ?)
                     """,
                     mappings_to_insert
                 )
-        # Note: 'with sqlite3.connect' automatically calls conn.commit() here on success.
-    
-    def _update_database(
-                        self, 
-                        detection_id: int, 
-                        label: str, 
-                        tag_type: str, 
-                        caformer_vector: Optional[List[float]],
-                        confidence: float = 1.0
-                    ) -> None:
-        """Handles SQLite database insertions for tags and character vectors."""
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("PRAGMA foreign_keys = ON;")
-
-            # Update ONLY the caformer_vector column
-            if caformer_vector is not None:
-                vector_json = json.dumps(caformer_vector)
-                cursor.execute(
-                    "UPDATE detections SET caformer_vector = ? WHERE detection_id = ?",
-                    (vector_json, detection_id)
-                )
-
-            # Insert tag and mapping logic remains the same
-            cursor.execute(
-                "INSERT OR IGNORE INTO tags (tag_name, tag_type) VALUES (?, ?)",
-                (label, tag_type)
-            )
-            
-            cursor.execute("SELECT tag_id FROM tags WHERE tag_name = ?", (label,))
-            tag_id = cursor.fetchone()[0]
-
-            cursor.execute(
-                """
-                INSERT OR REPLACE INTO detection_tag_mapping 
-                (detection_id, tag_id, pipeline_src, confidence) 
-                VALUES (?, ?, ?, ?)
-                """,
-                (detection_id, tag_id, "stage2_caformer_dbv4", confidence)
-            )
 
     def __del__(self):
         """Ensures VRAM is released when the object is destroyed."""

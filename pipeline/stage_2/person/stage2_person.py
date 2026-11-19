@@ -3,14 +3,14 @@ import gc
 import json
 import sqlite3
 import logging
-from typing import List, Tuple, Optional, Dict
+from pathlib import Path
+from typing import List, Tuple, Optional, Dict, Any
 
 import cv2
 import numpy as np
 from PIL import Image
 import onnxruntime as ort
 from insightface.app import FaceAnalysis
-from dotenv import dotenv_values
 from cryptography.fernet import Fernet
 
 logging.basicConfig(level=logging.ERROR, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -20,29 +20,31 @@ logger = logging.getLogger(__name__)
 class PersonPipeline:
     """
     Stage 2 Pipeline: Detects, aligns, encrypts, and identifies human faces within person crops
-    using InsightFace (RetinaFace + ArcFace). 
-    Features multi-pose gallery matching and border-padded landmark alignment.
+    using InsightFace (RetinaFace + ArcFace).
+    Features multi-pose gallery matching, border-padded landmark alignment, and zero-write search mode.
     """
 
     def __init__(self,
-                main_db_path: Optional[str] = None,
-                face_db_path: str = "face_vault.db",
-                encryption_key: Optional[str] = None,
-                device: str = "cpu",                  # 'cpu', 'gpu', or 'auto' (CPU recommended to save VRAM)
-                model_pack: str = "buffalo_l",        # 'buffalo_l' (ResNet50 - best for side profiles) or 'buffalo_s' (MobileFaceNet)
-                similarity_threshold: float = 0.35,   # Cosine similarity threshold (0.35-0.42 is ideal for cross-pose ArcFace)
-                det_score_threshold: float = 0.60,    # Minimum RetinaFace confidence to prevent false positives
-                faces_output_dir: Optional[str] = None,
-                insightface_cache_dir: Optional[str] = None
-            ):
-        self.pipline_name = "stage2_person_pipeline"
+                 main_db_path: Optional[str] = None,
+                 face_db_path: str = "face_vault.db",
+                 encryption_key: Optional[str] = None,
+                 device: str = "cpu",                  # 'cpu', 'gpu', 'cuda', or 'auto' (CPU recommended to save VRAM)
+                 model_pack: str = "buffalo_l",        # 'buffalo_l' (ResNet50 - best for side profiles) or 'buffalo_s'
+                 similarity_threshold: float = 0.35,   # Cosine similarity threshold (0.35-0.42 ideal for cross-pose ArcFace)
+                 det_score_threshold: float = 0.60,    # Minimum RetinaFace confidence to prevent false positives
+                 faces_output_dir: Optional[str] = None,
+                 insightface_cache_dir: Optional[str] = None,
+                 read_only: bool = False               # True in Search Mode: zero writes to face_vault.db or main_db
+                 ):
+        self.pipeline_name = "stage2_person_pipeline"
 
-        self.main_db_path = main_db_path
+        self.read_only = read_only
+        self.main_db_path = None if read_only else main_db_path
         self.face_db_path = face_db_path
         self.model_pack = model_pack
         self.similarity_threshold = similarity_threshold
         self.det_score_threshold = det_score_threshold
-        self.faces_output_dir = faces_output_dir
+        self.faces_output_dir = None if read_only else faces_output_dir
 
         # Initialize attributes early so __del__ never throws AttributeError if __init__ fails
         self.known_profiles: Dict[int, Tuple[str, np.ndarray]] = {}
@@ -50,7 +52,7 @@ class PersonPipeline:
 
         # 1. HARDWARE AUTO-DETECTION (ONNX)
         available_providers = ort.get_available_providers()
-        if device in ["auto", "gpu"]:
+        if device in ("auto", "gpu", "cuda"):
             if 'CUDAExecutionProvider' in available_providers:
                 self.device_mode = "gpu"
                 providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
@@ -58,7 +60,7 @@ class PersonPipeline:
             else:
                 self.device_mode = "cpu"
                 providers = ['CPUExecutionProvider']
-                if device == "gpu":
+                if device in ("gpu", "cuda"):
                     logger.warning("GPU requested, but 'CUDAExecutionProvider' is unavailable. Falling back to CPU.")
                 else:
                     logger.info(f"Using ONNX CPUExecutionProvider for InsightFace ({model_pack}).")
@@ -67,8 +69,8 @@ class PersonPipeline:
             providers = ['CPUExecutionProvider']
             logger.info(f"Manual override: Using CPU for InsightFace ({model_pack}) to preserve VRAM.")
 
-        # Load only detection and recognition modules (skips unnecessary age/gender/3d landmark models to save RAM)
-        kwargs = {
+        # Load only detection and recognition modules (skips age/gender/3D landmarks to save RAM)
+        kwargs: Dict[str, Any] = {
             'name': self.model_pack,
             'providers': providers,
             'allowed_modules': ['detection', 'recognition']
@@ -86,6 +88,8 @@ class PersonPipeline:
 
         # 2. BIOMETRIC ENCRYPTION SETUP
         if not encryption_key:
+            if self.read_only:
+                raise ValueError("encryption_key is required in read_only search mode to decrypt face_vault.db.")
             generated_key = Fernet.generate_key().decode('utf-8')
             logger.warning(
                 f"No FACE_DB_KEY provided! Generated temporary key: {generated_key} "
@@ -96,20 +100,36 @@ class PersonPipeline:
         self.cipher = Fernet(encryption_key.strip().encode('utf-8'))
 
         # 3. VAULT INITIALIZATION
-        self._init_face_vault()
-        self.load_profiles_from_vault()
+        if self.read_only:
+            if self.face_db_path and os.path.exists(self.face_db_path):
+                self.load_profiles_from_vault()
+            else:
+                logger.warning(f"Read-only search mode: face vault not found at '{self.face_db_path}'.")
+        else:
+            self._init_face_vault()
+            self.load_profiles_from_vault()
 
         if self.faces_output_dir:
             os.makedirs(self.faces_output_dir, exist_ok=True)
 
+    # -------------------------------------------------------------------------
     # SECURE FACE VAULT MANAGEMENT
+    # -------------------------------------------------------------------------
+    def _connect_vault(self, read_only: bool = False) -> sqlite3.Connection:
+        """Opens SQLite connection to face_vault.db (strictly read-only URI when requested)."""
+        if read_only:
+            ro_uri = f"{Path(self.face_db_path).resolve().as_uri()}?mode=ro"
+            return sqlite3.connect(ro_uri, uri=True, timeout=30.0)
+        return sqlite3.connect(self.face_db_path, timeout=30.0)
+
     def _init_face_vault(self) -> None:
         """Creates the isolated biometric database if it does not exist."""
         os.makedirs(os.path.dirname(os.path.abspath(self.face_db_path)), exist_ok=True)
 
-        with sqlite3.connect(self.face_db_path) as conn:
+        with self._connect_vault(read_only=False) as conn:
             cursor = conn.cursor()
             cursor.execute("PRAGMA foreign_keys = ON;")
+            cursor.execute("PRAGMA journal_mode = WAL;")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS face_identities (
@@ -127,7 +147,7 @@ class PersonPipeline:
                     sighting_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     detection_id INTEGER NOT NULL,
                     identity_id INTEGER NOT NULL,
-                    face_bbox TEXT NOT NULL, 
+                    face_bbox TEXT NOT NULL,
                     distance REAL NOT NULL,
                     encrypted_encoding BLOB NOT NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -173,8 +193,10 @@ class PersonPipeline:
         Storing a matrix of shape (N_sightings, 512) per identity allows multi-angle matching.
         """
         self.known_profiles.clear()
+        if not self.face_db_path or not os.path.exists(self.face_db_path):
+            return
 
-        with sqlite3.connect(self.face_db_path) as conn:
+        with self._connect_vault(read_only=self.read_only) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT identity_id, identity_name, encrypted_encoding FROM face_identities")
             identity_rows = cursor.fetchall()
@@ -184,7 +206,6 @@ class PersonPipeline:
                     anchor_vec = self._decrypt_vector(enc_blob)
                     vectors = [anchor_vec]
 
-                    # Also load historical sightings for multi-pose gallery matching
                     cursor.execute(
                         "SELECT encrypted_encoding FROM face_sightings WHERE identity_id = ?",
                         (identity_id,)
@@ -196,7 +217,6 @@ class PersonPipeline:
                         except Exception:
                             pass
 
-                    # Stack into a 2D matrix of shape (num_samples, 512)
                     self.known_profiles[identity_id] = (name, np.vstack(vectors))
                 except Exception as e:
                     logger.error(f"Failed to load identity_id {identity_id} ({name}): {e}")
@@ -219,28 +239,25 @@ class PersonPipeline:
             "UPDATE face_identities SET identity_name = ? WHERE identity_id = ?",
             (final_name, new_id)
         )
-        # Store as (1, 512) matrix in cache
         self.known_profiles[new_id] = (final_name, norm_encoding.reshape(1, 512))
         logger.info(f"Registered new face identity: '{final_name}' (ID: {new_id})")
         return new_id, final_name
 
-    # ------------------------------------------
-    # CORE STAGE 2 PROCESSING
-    # ------------------------------------------
-    def process_image(self,
-                      detection_id: int,
-                      person_crop_pil: Image.Image,
-                      save_debug_faces: bool = False
-                    ) -> List[str]:
+    # -------------------------------------------------------------------------
+    # SHARED FACE DETECTION & MATCHING HELPERS
+    # -------------------------------------------------------------------------
+    def _extract_faces(self, person_crop_pil: Image.Image) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
         """
-        Pads the crop to prevent edge-landmark distortion, detects faces, and matches
-        512D ArcFace embeddings against the multi-pose identity gallery using Cosine Similarity.
+        Applies 15% border padding, detects faces with RetinaFace, filters tiny false positives,
+        and returns (rgb_orig, valid_faces).
         """
+        if self.app is None:
+            raise RuntimeError("InsightFace app is not loaded.")
+
         rgb_orig = np.array(person_crop_pil.convert("RGB"))
         orig_h, orig_w = rgb_orig.shape[:2]
         bgr_orig = cv2.cvtColor(rgb_orig, cv2.COLOR_RGB2BGR)
 
-        # Add 15% border padding so faces touching crop edges get accurate 5-point landmarks
         pad_y = max(32, int(orig_h * 0.15))
         pad_x = max(32, int(orig_w * 0.15))
         bgr_padded = cv2.copyMakeBorder(
@@ -248,9 +265,111 @@ class PersonPipeline:
             borderType=cv2.BORDER_CONSTANT, value=[0, 0, 0]
         )
 
-        faces = self.app.get(bgr_padded)
+        raw_faces = self.app.get(bgr_padded)
+        valid_faces: List[Dict[str, Any]] = []
 
-        if not faces:
+        for face in raw_faces:
+            bbox_w = face.bbox[2] - face.bbox[0]
+            bbox_h = face.bbox[3] - face.bbox[1]
+            if bbox_w < 40 or bbox_h < 40:
+                continue
+
+            raw_emb = getattr(face, 'normed_embedding', None)
+            if raw_emb is None:
+                raw_emb = face.embedding
+            target_encoding = self._l2_normalize(raw_emb)
+
+            padded_bbox = face.bbox.astype(int)
+            left = int(np.clip(padded_bbox[0] - pad_x, 0, orig_w))
+            top = int(np.clip(padded_bbox[1] - pad_y, 0, orig_h))
+            right = int(np.clip(padded_bbox[2] - pad_x, 0, orig_w))
+            bottom = int(np.clip(padded_bbox[3] - pad_y, 0, orig_h))
+
+            valid_faces.append({
+                "bbox": [left, top, right, bottom],
+                "embedding": target_encoding
+            })
+
+        return rgb_orig, valid_faces
+
+    def _match_against_gallery(self,
+                               target_encoding: np.ndarray,
+                               threshold: Optional[float] = None) -> List[Dict[str, Any]]:
+        """
+        Computes max multi-pose cosine similarity against every identity in memory.
+        Returns all identities meeting threshold, sorted descending by similarity.
+        """
+        thresh = self.similarity_threshold if threshold is None else threshold
+        matches: List[Dict[str, Any]] = []
+
+        for identity_id, (name, gallery_matrix) in self.known_profiles.items():
+            max_pose_sim = float(np.max(np.dot(gallery_matrix, target_encoding)))
+            if max_pose_sim >= thresh:
+                matches.append({
+                    "identity_id": identity_id,
+                    "identity": name,
+                    "similarity": round(float(np.clip(max_pose_sim, 0.0, 1.0)), 4)
+                })
+
+        matches.sort(key=lambda x: x["similarity"], reverse=True)
+        return matches
+
+    # -------------------------------------------------------------------------
+    # SEARCH MODE (ZERO-WRITE, RETURNS SCORED IDENTITIES)
+    # -------------------------------------------------------------------------
+    def search_crop(self,
+                    person_crop_pil: Image.Image,
+                    similarity_threshold: Optional[float] = None,
+                    top_k_identities: int = 3) -> List[Dict[str, Any]]:
+        """
+        Read-only face matching for Search Mode.
+        Does NOT write to face_vault.db, main_db, or mutate in-memory galleries.
+        Returns a list of detected faces with their top matching vault identities & scores.
+        """
+        _, valid_faces = self._extract_faces(person_crop_pil)
+        if not valid_faces:
+            return []
+
+        results: List[Dict[str, Any]] = []
+        for face in valid_faces:
+            candidates = self._match_against_gallery(
+                face["embedding"],
+                threshold=similarity_threshold
+            )[:top_k_identities]
+
+            best = candidates[0] if candidates else None
+            results.append({
+                "face_bbox": face["bbox"],
+                "matched_identity": best["identity"] if best else None,
+                "similarity": best["similarity"] if best else 0.0,
+                "candidates": candidates
+            })
+
+        return results
+
+    # -------------------------------------------------------------------------
+    # STORE / INGEST MODE (CORE STAGE 2 PROCESSING)
+    # -------------------------------------------------------------------------
+    def process_image(self,
+                      detection_id: int,
+                      person_crop_pil: Image.Image,
+                      save_debug_faces: bool = False
+                      ) -> List[str]:
+        """
+        Detects faces and matches 512D ArcFace embeddings against the multi-pose identity gallery.
+        In store mode, registers new identities and persists sightings + tags.
+        In read_only mode, returns matched names without mutating any DB or gallery.
+        """
+        if self.read_only:
+            search_hits = self.search_crop(person_crop_pil, top_k_identities=1)
+            if not search_hits:
+                return ["face_hidden"]
+            matched_names = [h["matched_identity"] for h in search_hits if h["matched_identity"]]
+            return matched_names if matched_names else ["unknown_face"]
+
+        rgb_orig, valid_faces = self._extract_faces(person_crop_pil)
+
+        if not valid_faces:
             if self.main_db_path:
                 self._update_main_database(detection_id, [("face_hidden", "face_status", 1.0)])
             logger.info(f"Detection {detection_id}: No visible face detected ('face_hidden').")
@@ -259,53 +378,21 @@ class PersonPipeline:
         assigned_names: List[str] = []
         main_db_payload: List[Tuple[str, str, float]] = []
 
-        with sqlite3.connect(self.face_db_path) as vault_conn:
+        with self._connect_vault(read_only=False) as vault_conn:
             vault_cursor = vault_conn.cursor()
             vault_cursor.execute("PRAGMA foreign_keys = ON;")
 
-            for face_idx, face in enumerate(faces):
-                # Calculate face width and height
-                bbox_w = face.bbox[2] - face.bbox[0]
-                bbox_h = face.bbox[3] - face.bbox[1]
-                
-                # Skip tiny faces (likely background photobombers or t-shirt prints)
-                if bbox_w < 40 or bbox_h < 40:
-                    continue
+            for face_idx, face in enumerate(valid_faces):
+                target_encoding = face["embedding"]
+                bbox = face["bbox"]
+                left, top, right, bottom = bbox
 
-                # Prefer InsightFace's pre-normalized embedding if present
-                raw_emb = getattr(face, 'normed_embedding', None)
-                if raw_emb is None:
-                    raw_emb = face.embedding
-                target_encoding = self._l2_normalize(raw_emb)
+                matches = self._match_against_gallery(target_encoding)
 
-                # Translate bounding box from padded image back to original crop coordinates
-                padded_bbox = face.bbox.astype(int)
-                left = int(np.clip(padded_bbox[0] - pad_x, 0, orig_w))
-                top = int(np.clip(padded_bbox[1] - pad_y, 0, orig_h))
-                right = int(np.clip(padded_bbox[2] - pad_x, 0, orig_w))
-                bottom = int(np.clip(padded_bbox[3] - pad_y, 0, orig_h))
-                bbox = [left, top, right, bottom]
-
-                matched_id = None
-                assigned_name = None
-                best_similarity = -1.0
-                best_candidate_name = "None"
-
-                # Multi-Pose Cosine Similarity Matching
-                if self.known_profiles:
-                    for identity_id, (name, gallery_matrix) in self.known_profiles.items():
-                        # Dot product against all known poses of this person: shape (N_poses,)
-                        pose_similarities = np.dot(gallery_matrix, target_encoding)
-                        max_pose_sim = float(np.max(pose_similarities))
-
-                        if max_pose_sim > best_similarity:
-                            best_similarity = max_pose_sim
-                            best_candidate_name = name
-                            if max_pose_sim >= self.similarity_threshold:
-                                matched_id = identity_id
-                                assigned_name = name
-
-                if matched_id is not None:
+                if matches:
+                    matched_id = matches[0]["identity_id"]
+                    assigned_name = matches[0]["identity"]
+                    best_similarity = matches[0]["similarity"]
                     logger.info(
                         f"Detection {detection_id} (Face {face_idx}): Matched '{assigned_name}' "
                         f"with Cosine Similarity = {best_similarity:.4f} (Threshold: {self.similarity_threshold})"
@@ -317,20 +404,14 @@ class PersonPipeline:
                         np.vstack([curr_matrix, target_encoding.reshape(1, 512)])
                     )
                 else:
-                    if self.known_profiles:
-                        logger.info(
-                            f"Detection {detection_id} (Face {face_idx}): Closest match was '{best_candidate_name}' "
-                            f"with Cosine Similarity = {best_similarity:.4f} (< {self.similarity_threshold}). Registering new identity."
-                        )
                     matched_id, assigned_name = self._register_new_identity(vault_cursor, target_encoding)
                     best_similarity = 1.0
 
-                # Cosine distance in [0.0, 2.0] stored in 'distance' column for schema compatibility
                 cosine_distance = round(float(max(0.0, 1.0 - best_similarity)), 4)
 
                 vault_cursor.execute(
                     """
-                    INSERT INTO face_sightings 
+                    INSERT INTO face_sightings
                     (detection_id, identity_id, face_bbox, distance, encrypted_encoding)
                     VALUES (?, ?, ?, ?, ?)
                     """,
@@ -347,21 +428,21 @@ class PersonPipeline:
                 assigned_names.append(assigned_name)
                 main_db_payload.append((assigned_name, "person_identity", confidence))
 
-                # --- DEBUGGING: SAVE THE FACE CROP ---
-                if save_debug_faces and self.faces_output_dir:
-                    if right > left and bottom > top:
-                        face_crop_rgb = rgb_orig[top:bottom, left:right]
-                        debug_filename = f"det_{detection_id}_face{face_idx}_{assigned_name}_sim{confidence:.2f}.png"
-                        debug_path = os.path.join(self.faces_output_dir, debug_filename)
-                        Image.fromarray(face_crop_rgb).save(debug_path)
-                        logger.info(f"Saved debug face crop to: {debug_path}")
+                if save_debug_faces and self.faces_output_dir and right > left and bottom > top:
+                    face_crop_rgb = rgb_orig[top:bottom, left:right]
+                    debug_filename = f"det_{detection_id}_face{face_idx}_{assigned_name}_sim{confidence:.2f}.png"
+                    debug_path = os.path.join(self.faces_output_dir, debug_filename)
+                    Image.fromarray(face_crop_rgb).save(debug_path)
+                    logger.info(f"Saved debug face crop to: {debug_path}")
 
         if self.main_db_path and main_db_payload:
             self._update_main_database(detection_id, main_db_payload)
 
         return assigned_names
 
-    # MAIN DB & HITL
+    # -------------------------------------------------------------------------
+    # MAIN DB & HITL IDENTITY MANAGEMENT
+    # -------------------------------------------------------------------------
     def _get_or_create_tag(self, cursor: sqlite3.Cursor, tag_name: str, tag_type: str) -> int:
         cursor.execute("INSERT OR IGNORE INTO tags (tag_name, tag_type) VALUES (?, ?)", (tag_name, tag_type))
         cursor.execute("SELECT tag_id FROM tags WHERE tag_name = ?", (tag_name,))
@@ -371,62 +452,103 @@ class PersonPipeline:
         return row[0]
 
     def _update_main_database(self, detection_id: int, matched_results: List[Tuple[str, str, float]]) -> None:
-        if not self.main_db_path or not os.path.exists(self.main_db_path):
+        if self.read_only or not self.main_db_path or not os.path.exists(self.main_db_path):
             return
 
-        with sqlite3.connect(self.main_db_path) as conn:
+        with sqlite3.connect(self.main_db_path, timeout=30.0) as conn:
             cursor = conn.cursor()
             cursor.execute("PRAGMA foreign_keys = ON;")
             mappings = [
-                (detection_id, self._get_or_create_tag(cursor, t_name, t_type), self.pipline_name, conf)
+                (detection_id, self._get_or_create_tag(cursor, t_name, t_type), self.pipeline_name, conf)
                 for t_name, t_type, conf in matched_results
             ]
             if mappings:
                 cursor.executemany(
-                            """
-                            INSERT OR REPLACE INTO detection_tag_mapping 
-                            (detection_id, tag_id, pipeline_src, confidence) 
-                            VALUES (?, ?, ?, ?)
-                            """,
-                            mappings
-                        )
+                    """
+                    INSERT OR REPLACE INTO detection_tag_mapping
+                    (detection_id, tag_id, pipeline_src, confidence)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    mappings
+                )
 
     def rename_identity(self, old_name: str, new_name: str) -> None:
-        with sqlite3.connect(self.face_db_path) as vault_conn:
+        """
+        Renames an identity across face_vault.db and image_pipeline.db.
+        If new_name already exists, safely merges old_name's sightings into new_name.
+        """
+        if self.read_only:
+            raise RuntimeError("Cannot rename identities when PersonPipeline is initialized in read_only mode.")
+
+        old_name = old_name.strip()
+        new_name = new_name.strip()
+        if not old_name or not new_name:
+            raise ValueError("Both old_name and new_name must be non-empty.")
+
+        with self._connect_vault(read_only=False) as vault_conn:
             v_cursor = vault_conn.cursor()
-            v_cursor.execute(
-                "UPDATE face_identities SET identity_name = ?, is_human_verified = 1 WHERE identity_name = ?",
-                (new_name, old_name)
-            )
-            if v_cursor.rowcount == 0:
+            v_cursor.execute("PRAGMA foreign_keys = ON;")
+
+            v_cursor.execute("SELECT identity_id FROM face_identities WHERE identity_name = ?", (old_name,))
+            old_row = v_cursor.fetchone()
+            if not old_row:
                 raise ValueError(f"Identity '{old_name}' not found in face vault.")
+            old_id = old_row[0]
+
+            v_cursor.execute("SELECT identity_id FROM face_identities WHERE identity_name = ?", (new_name,))
+            existing_target = v_cursor.fetchone()
+
+            if existing_target and existing_target[0] != old_id:
+                # Merge old identity sightings into the existing target identity
+                target_id = existing_target[0]
+                v_cursor.execute(
+                    "UPDATE face_sightings SET identity_id = ? WHERE identity_id = ?",
+                    (target_id, old_id)
+                )
+                v_cursor.execute(
+                    "UPDATE face_identities SET is_human_verified = 1 WHERE identity_id = ?",
+                    (target_id,)
+                )
+                v_cursor.execute("DELETE FROM face_identities WHERE identity_id = ?", (old_id,))
+            else:
+                v_cursor.execute(
+                    "UPDATE face_identities SET identity_name = ?, is_human_verified = 1 WHERE identity_id = ?",
+                    (new_name, old_id)
+                )
 
         self.load_profiles_from_vault()
 
         if self.main_db_path and os.path.exists(self.main_db_path):
-            with sqlite3.connect(self.main_db_path) as main_conn:
+            with sqlite3.connect(self.main_db_path, timeout=30.0) as main_conn:
                 m_cursor = main_conn.cursor()
                 m_cursor.execute("PRAGMA foreign_keys = ON;")
                 new_tag_id = self._get_or_create_tag(m_cursor, new_name, "person_identity")
 
                 m_cursor.execute("SELECT tag_id FROM tags WHERE tag_name = ?", (old_name,))
                 row = m_cursor.fetchone()
-                if row:
+                if row and row[0] != new_tag_id:
                     m_cursor.execute(
                         "UPDATE OR REPLACE detection_tag_mapping SET tag_id = ?, is_human_verified = 1 WHERE tag_id = ?",
                         (new_tag_id, row[0])
                     )
                     m_cursor.execute("DELETE FROM tags WHERE tag_id = ?", (row[0],))
+
         logger.info(f"HITL Update Complete: '{old_name}' -> '{new_name}'")
 
     def release_resources(self) -> None:
         if hasattr(self, 'known_profiles') and self.known_profiles is not None:
             self.known_profiles.clear()
+        if hasattr(self, 'app') and self.app is not None:
+            del self.app
+            self.app = None
         gc.collect()
+
+    def release_vram(self) -> None:
+        """Alias for orchestrator interface consistency."""
+        self.release_resources()
 
     def __del__(self):
         self.release_resources()
-
 
 # EXAMPLE USAGE
 if __name__ == "__main__":
