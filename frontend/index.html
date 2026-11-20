@@ -63,6 +63,78 @@
             <!-- Auto-expanding Textbox -->
             <textarea id="search-query" placeholder="Enter search query..." rows="1"></textarea>
             
+            <!-- Expandable Search Parameters -->
+            <div class="params-accordion" id="params-section">
+                <button type="button" class="params-header" id="params-toggle-btn" aria-expanded="false">
+                    <span>Parameters</span>
+                    <svg class="params-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                </button>
+
+                <div class="params-body" id="params-content">
+                    <div class="params-inner">
+                        <!-- min_score -->
+                        <div class="param-row">
+                            <div class="param-label-row">
+                                <label for="param-min-score" title="Minimum similarity score required to show a result (min_score)">Match Strictness</label>
+                                <span class="param-value" id="val-min-score">0.45</span>
+                            </div>
+                            <input type="range" id="param-min-score" min="0.05" max="0.95" step="0.05" value="0.45">
+                        </div>
+
+                        <!-- top_k -->
+                        <div class="param-row">
+                            <div class="param-label-row">
+                                <label for="param-top-k" title="Maximum number of matching images to return (top_k)">Max Results</label>
+                                <span class="param-value" id="val-top-k">12</span>
+                            </div>
+                            <input type="range" id="param-top-k" min="4" max="50" step="1" value="12">
+                        </div>
+
+                        <!-- image_weight -->
+                        <div class="param-row">
+                            <div class="param-label-row">
+                                <label for="param-image-weight" title="How much visual similarity matters in hybrid search (image_weight)">Image Priority</label>
+                                <span class="param-value" id="val-image-weight">0.60</span>
+                            </div>
+                            <input type="range" id="param-image-weight" min="0.00" max="1.00" step="0.05" value="0.60">
+                        </div>
+
+                        <!-- text_weight -->
+                        <div class="param-row">
+                            <div class="param-label-row">
+                                <label for="param-text-weight" title="How much text query relevance matters in hybrid search (text_weight)">Text Priority</label>
+                                <span class="param-value" id="val-text-weight">0.40</span>
+                            </div>
+                            <input type="range" id="param-text-weight" min="0.00" max="1.00" step="0.05" value="0.40">
+                        </div>
+
+                        <!-- detection_confidence -->
+                        <div class="param-row">
+                            <div class="param-label-row">
+                                <label for="param-det-conf" title="Lower values detect more subtle objects in the query image (detection_confidence)">Object Detection Threshold</label>
+                                <span class="param-value" id="val-det-conf">0.15</span>
+                            </div>
+                            <input type="range" id="param-det-conf" min="0.05" max="0.80" step="0.05" value="0.15">
+                        </div>
+
+                        <!-- require_text_match -->
+                        <div class="param-toggle-row">
+                            <label for="param-require-text" title="Only keep results that also match your text query (require_text_match)">
+                                Must Match Text Query
+                            </label>
+                            <label class="switch">
+                                <input type="checkbox" id="param-require-text">
+                                <span class="switch-slider"></span>
+                            </label>
+                        </div>
+
+                        <button type="button" id="reset-params-btn" class="reset-params-btn">Reset to Defaults</button>
+                    </div>
+                </div>
+            </div>
+
             <button id="search-btn">Search</button>
             <button id="cancel-btn" style="display: none; background-color: #ff9800;">Cancel Search</button>
             <button id="clear-all-btn" style="display: none; background-color: #f44336;">Clear All</button>
@@ -110,6 +182,16 @@
                     <div class="detail-group">
                         <label for="modal-tags">Tags (comma separated):</label>
                         <textarea id="modal-tags" class="editable-field custom-scrollbar" readonly rows="3"></textarea>
+                    </div>
+                    
+                    <div class="detail-group">
+                        <label for="modal-characters">Characters</label>
+                        <textarea id="modal-characters" class="editable-field custom-scrollbar" rows="2" placeholder="No characters named — click Edit to rename or add (comma-separated)" readonly></textarea>
+                    </div>
+
+                    <div class="detail-group">
+                        <label for="modal-persons">Persons (Faces)</label>
+                        <textarea id="modal-persons" class="editable-field custom-scrollbar" rows="2" placeholder="No persons named — click Edit to rename or add (comma-separated)" readonly></textarea>
                     </div>
                     
                     <div class="modal-actions">

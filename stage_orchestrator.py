@@ -3,6 +3,7 @@ import gc
 import json
 import logging
 from typing import Dict, Any, List, Optional, Set
+import threading
 
 import torch
 from dotenv import dotenv_values
@@ -17,6 +18,15 @@ from pipeline.search import SearchEngine
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+class SearchCancelledError(Exception):
+    """Raised when a search is cancelled mid-pipeline."""
+    pass
+
+def _check_cancelled(cancel_event: threading.Event | None, stage: str = "") -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        where = f" during {stage}" if stage else ""
+        logger.info(f"[CANCEL] Cancellation signal detected{where}. Stopping pipeline...")
+        raise SearchCancelledError(f"Search cancelled by user{where}.")
 
 class ALICE_Orchestrator:
     """
@@ -83,13 +93,16 @@ class ALICE_Orchestrator:
                           crop_dir: Optional[str] = '',
                           annotation_dir: Optional[str] = '',
                           face_crop_dir: Optional[str] = '',
-                          verbose: bool = False
+                          verbose: bool = False,
+                          cancel_event: threading.Event | None = None,
                           ) -> Dict[str, Any]:
         """Runs Stage 1A -> SigLIP 2 Embedder -> Stage 2 sequentially (one heavy model in VRAM at a time)."""
         active_db_path = self.db_path if store_in_db else None
         visualize = visualize or (self.visualize if store_in_db else False)
         logger.info(f"=== Starting ALICE Pipeline [{'INGEST' if store_in_db else 'SEARCH'}] ===")
-
+        
+        _check_cancelled(cancel_event, "_execute_pipeline:start")
+        
         if not image_paths and text_query:
             return self._run_text_only_extraction(text_query, verbose=verbose)
 
@@ -112,6 +125,7 @@ class ALICE_Orchestrator:
         try:
             for img_path in image_paths:
                 try:
+                    _check_cancelled(cancel_event, "Stage1 : processing image")
                     _, metadata, objects_found, _ = stage1.process_image(
                         image_path=img_path,
                         visualize=visualize,
@@ -146,6 +160,8 @@ class ALICE_Orchestrator:
         )
         try:
             for item in staged_images:
+                _check_cancelled(cancel_event, "Stage1 : Embedding image")
+
                 img_path = item["source_image"]
                 dets = item["detections"]
                 try:
@@ -210,6 +226,8 @@ class ALICE_Orchestrator:
 
         # PHASE 2A: Person Pipeline (InsightFace buffalo_l + Fernet Vault)
         if person_objs:
+            _check_cancelled(cancel_event, "Stage2: Person starting")
+
             self._run_stage2_person(
                 person_objs=person_objs,
                 active_db_path=active_db_path,
@@ -218,17 +236,24 @@ class ALICE_Orchestrator:
                 visualize=visualize,
                 failed_image_ids=failed_image_ids
             )
+            _check_cancelled(cancel_event, "Stage2: Person ending")
+
 
         # PHASE 2B: Character Pipeline (CAFormer dbv4-full)
         if char_objs:
+            _check_cancelled(cancel_event, "Stage2: Character starting")
+
             self._run_stage2_character(
                 char_objs=char_objs,
                 active_db_path=active_db_path,
                 failed_image_ids=failed_image_ids
             )
+            _check_cancelled(cancel_event, "Stage2: Character ending")
 
         # PHASE 2C: Universal Pipeline (Qwen3-VL Crops + Optional Hybrid Text Expansion)
         if univ_objs or (text_query and text_query.strip()):
+            _check_cancelled(cancel_event, "Stage2: Universal starting")
+
             text_expansion = self._run_stage2_universal(
                 univ_objs=univ_objs,
                 active_db_path=active_db_path,
@@ -236,6 +261,8 @@ class ALICE_Orchestrator:
                 verbose=verbose,
                 failed_image_ids=failed_image_ids
             )
+            _check_cancelled(cancel_event, "Stage2: Universal ending")
+
 
         # Mark all completely processed images as is_processed = 1
         if store_in_db and active_db_path:
@@ -261,8 +288,11 @@ class ALICE_Orchestrator:
             "text_vectors": text_vectors
         }
 
-    def _run_text_only_extraction(self, text_query: str, verbose: bool = False) -> Dict[str, Any]:
+    def _run_text_only_extraction(self, text_query: str, verbose: bool = False,
+                                  cancel_event: threading.Event | None = None) -> Dict[str, Any]:
         """Fast path for Text-Only search: Qwen (no vision projector) -> SigLIP 2 text encoder."""
+        _check_cancelled(cancel_event, "Text only: QWEN starting")
+        
         u_pipeline = UniversalPipeline(
             hf_cache_dir=self.hf_cache_dir,
             db_path=None,
@@ -283,6 +313,8 @@ class ALICE_Orchestrator:
             del u_pipeline
             gc.collect()
 
+        _check_cancelled(cancel_event, "Text only: Siglip starting")
+
         text_vectors: List[List[float]] = []
         embedder = ImageEmbedder(
             model_id=self.embedder_model_id,
@@ -293,6 +325,7 @@ class ALICE_Orchestrator:
         )
         try:
             for phrase in (text_expansion.get("visual_queries") or [text_query.strip()]):
+                _check_cancelled(cancel_event, "text_only:embedding_phrases")
                 vec = embedder.embed_text(phrase)
                 if vec:
                     text_vectors.append(vec)
@@ -513,7 +546,9 @@ class ALICE_Orchestrator:
                           require_text_match: bool = False,
                           image_weight: float = 0.60,
                           text_weight: float = 0.40,
-                          verbose: bool = False) -> Dict[str, Any]:
+                          verbose: bool = False,
+                          cancel_event: threading.Event | None = None,
+                          ) -> Dict[str, Any]:
         """
         Unified search across Image-Only, Text-Only, and Hybrid modes.
           - min_score: Final calibrated [0.0, 1.0] cutoff applied consistently to all modes.
@@ -527,25 +562,40 @@ class ALICE_Orchestrator:
         if has_image and not os.path.exists(query_image_path):
             raise FileNotFoundError(f"Query image not found: {query_image_path}")
 
-        extracted = self._execute_pipeline(
-            image_paths=[query_image_path] if has_image else [],
-            store_in_db=False,
-            text_query=text_query.strip() if has_text else None,
-            confidence_threshold=detection_confidence,
-            visualize=False,
-            verbose=verbose
-        )
+        try :
+            _check_cancelled(cancel_event, "multimodal_search:start")
 
-        return self.search_engine.search(
-            extracted=extracted,
-            query_image_path=query_image_path if has_image else None,
-            text_query=text_query.strip() if has_text else None,
-            min_score=min_score,
-            top_k=top_k,
-            require_text_match=require_text_match,
-            image_weight=image_weight,
-            text_weight=text_weight,
-        )
+            extracted = self._execute_pipeline(
+                image_paths=[query_image_path] if has_image else [],
+                store_in_db=False,
+                text_query=text_query.strip() if has_text else None,
+                confidence_threshold=detection_confidence,
+                visualize=False,
+                verbose=verbose,
+                cancel_event=cancel_event
+            )
+            _check_cancelled(cancel_event, "multimodal_search:pre_search_engine") 
+
+            return self.search_engine.search(
+                extracted=extracted,
+                query_image_path=query_image_path if has_image else None,
+                text_query=text_query.strip() if has_text else None,
+                min_score=min_score,
+                top_k=top_k,
+                require_text_match=require_text_match,
+                image_weight=image_weight,
+                text_weight=text_weight,
+            )
+        except SearchCancelledError:
+            logger.info("[CANCEL] multimodal_search aborted cleanly.")
+            return {
+                "search_mode": "cancelled",
+                "query_image": query_image_path,
+                "text_query": text_query,
+                "total_matches": 0,
+                "matches": [],
+                "cancelled": True,
+            }
 
     def search_by_image(self,
                         query_image_path: str,
