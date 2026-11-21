@@ -12,6 +12,17 @@
 
     <!-- Pill-shaped sliding theme toggle -->
     <header id="top-bar">
+
+        <a href="/curation" class="top-nav-link" title="Open Dataset Curation & Identity Manager">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+        </svg>
+        <span>Curation UI</span>
+        </a>
+
         <!-- Wallpaper Toggle Button -->
         <button id="bg-toggle-btn" class="icon-btn" title="Toggle Wallpaper">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -74,60 +85,78 @@
 
                 <div class="params-body" id="params-content">
                     <div class="params-inner">
-                        <!-- min_score -->
-                        <div class="param-row">
-                            <div class="param-label-row">
-                                <label for="param-min-score" title="Minimum similarity score required to show a result (min_score)">Match Strictness</label>
-                                <span class="param-value" id="val-min-score">0.45</span>
+                        <!-- Group 1: General (Active whenever Image or Text is present) -->
+                        <div class="param-group" id="group-general">
+                            <div class="param-group-header">
+                                <span class="param-group-title">General</span>
+                                <span class="param-group-badge" id="badge-general">Add image or text</span>
                             </div>
-                            <input type="range" id="param-min-score" min="0.05" max="0.95" step="0.05" value="0.45">
+
+                            <div class="param-row">
+                                <div class="param-label-row">
+                                    <label for="param-min-score" title="Minimum similarity score required to show a result (min_score)">Match Strictness</label>
+                                    <span class="param-value" id="val-min-score">0.45</span>
+                                </div>
+                                <input type="range" id="param-min-score" min="0.05" max="0.95" step="0.05" value="0.45">
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-label-row">
+                                    <label for="param-top-k" title="Maximum number of matching images to return (top_k)">Max Results</label>
+                                    <span class="param-value" id="val-top-k">12</span>
+                                </div>
+                                <input type="range" id="param-top-k" min="4" max="50" step="1" value="12">
+                            </div>
                         </div>
 
-                        <!-- top_k -->
-                        <div class="param-row">
-                            <div class="param-label-row">
-                                <label for="param-top-k" title="Maximum number of matching images to return (top_k)">Max Results</label>
-                                <span class="param-value" id="val-top-k">12</span>
+                        <!-- Group 2: Image Parameters (Active only when an Image is uploaded) -->
+                        <div class="param-group" id="group-image">
+                            <div class="param-group-header">
+                                <span class="param-group-title">Image Input</span>
+                                <span class="param-group-badge" id="badge-image">Requires image</span>
                             </div>
-                            <input type="range" id="param-top-k" min="4" max="50" step="1" value="12">
+
+                            <div class="param-row">
+                                <div class="param-label-row">
+                                    <label for="param-det-conf" title="Lower values detect more subtle objects in the query image (detection_confidence)">Object Detection Threshold</label>
+                                    <span class="param-value" id="val-det-conf">0.15</span>
+                                </div>
+                                <input type="range" id="param-det-conf" min="0.05" max="0.80" step="0.05" value="0.15">
+                            </div>
                         </div>
 
-                        <!-- image_weight -->
-                        <div class="param-row">
-                            <div class="param-label-row">
-                                <label for="param-image-weight" title="How much visual similarity matters in hybrid search (image_weight)">Image Priority</label>
-                                <span class="param-value" id="val-image-weight">0.60</span>
+                        <!-- Group 3: Text & Hybrid Parameters -->
+                        <div class="param-group" id="group-text-hybrid">
+                            <div class="param-group-header">
+                                <span class="param-group-title">Text &amp; Hybrid</span>
+                                <span class="param-group-badge" id="badge-text-hybrid">Requires text</span>
                             </div>
-                            <input type="range" id="param-image-weight" min="0.00" max="1.00" step="0.05" value="0.60">
-                        </div>
 
-                        <!-- text_weight -->
-                        <div class="param-row">
-                            <div class="param-label-row">
-                                <label for="param-text-weight" title="How much text query relevance matters in hybrid search (text_weight)">Text Priority</label>
-                                <span class="param-value" id="val-text-weight">0.40</span>
+                            <div class="param-toggle-row" id="row-require-text">
+                                <label for="param-require-text" title="Only keep results that also match your text query (require_text_match)">
+                                    Must Match Text Query
+                                </label>
+                                <label class="switch">
+                                    <input type="checkbox" id="param-require-text">
+                                    <span class="switch-slider"></span>
+                                </label>
                             </div>
-                            <input type="range" id="param-text-weight" min="0.00" max="1.00" step="0.05" value="0.40">
-                        </div>
 
-                        <!-- detection_confidence -->
-                        <div class="param-row">
-                            <div class="param-label-row">
-                                <label for="param-det-conf" title="Lower values detect more subtle objects in the query image (detection_confidence)">Object Detection Threshold</label>
-                                <span class="param-value" id="val-det-conf">0.15</span>
+                            <div class="param-row" id="row-image-weight">
+                                <div class="param-label-row">
+                                    <label for="param-image-weight" title="How much visual similarity matters in hybrid search (image_weight)">Image Priority</label>
+                                    <span class="param-value" id="val-image-weight">0.60</span>
+                                </div>
+                                <input type="range" id="param-image-weight" min="0.00" max="1.00" step="0.05" value="0.60">
                             </div>
-                            <input type="range" id="param-det-conf" min="0.05" max="0.80" step="0.05" value="0.15">
-                        </div>
 
-                        <!-- require_text_match -->
-                        <div class="param-toggle-row">
-                            <label for="param-require-text" title="Only keep results that also match your text query (require_text_match)">
-                                Must Match Text Query
-                            </label>
-                            <label class="switch">
-                                <input type="checkbox" id="param-require-text">
-                                <span class="switch-slider"></span>
-                            </label>
+                            <div class="param-row" id="row-text-weight">
+                                <div class="param-label-row">
+                                    <label for="param-text-weight" title="How much text query relevance matters in hybrid search (text_weight)">Text Priority</label>
+                                    <span class="param-value" id="val-text-weight">0.40</span>
+                                </div>
+                                <input type="range" id="param-text-weight" min="0.00" max="1.00" step="0.05" value="0.40">
+                            </div>
                         </div>
 
                         <button type="button" id="reset-params-btn" class="reset-params-btn">Reset to Defaults</button>

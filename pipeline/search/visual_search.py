@@ -1,12 +1,83 @@
 import os
 import json
-from typing import Dict, Any, List, Optional
+import logging
+from typing import Dict, Any, List, Optional, Tuple
 
 import duckdb
 
+try:
+    from PIL import Image as PILImage
+except ImportError:
+    PILImage = None
+
 from .db_helpers import extract_color_terms, build_color_match_sql
 
+logger = logging.getLogger(__name__)
+
 MIN_NATURE_CONFIDENCE = 0.40
+MIN_IMAGE_PX = 45
+
+
+def _parse_metadata(meta_raw: Any) -> Dict[str, Any]:
+    if isinstance(meta_raw, dict):
+        return meta_raw
+    if isinstance(meta_raw, str) and meta_raw.strip():
+        try:
+            return json.loads(meta_raw)
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _get_image_size(record_or_meta: Any, image_path: Optional[str] = None) -> Tuple[Optional[int], Optional[int]]:
+    """Extracts (width, height) from record/metadata, falling back to image header inspection."""
+    data = _parse_metadata(record_or_meta)
+    meta = _parse_metadata(data.get("metadata")) if "metadata" in data else data
+
+    for source in (data, meta):
+        w = source.get("width") or source.get("image_width")
+        h = source.get("height") or source.get("image_height")
+        if w is not None and h is not None:
+            try:
+                return int(w), int(h)
+            except (TypeError, ValueError):
+                pass
+
+    resolved_path = image_path or data.get("image_path")
+    if not resolved_path and data.get("dir_path") and data.get("file_name"):
+        resolved_path = os.path.join(data["dir_path"], data["file_name"])
+
+    if resolved_path and PILImage is not None and os.path.isfile(resolved_path):
+        try:
+            with PILImage.open(resolved_path) as im:
+                return int(im.width), int(im.height)
+        except Exception:
+            pass
+
+    return None, None
+
+
+def _is_small_dimensions(width: Optional[int], height: Optional[int], min_px: int = MIN_IMAGE_PX) -> bool:
+    return width is not None and height is not None and (width < min_px or height < min_px)
+
+
+def _get_bbox_size(bbox: Any) -> Tuple[Optional[float], Optional[float]]:
+    if isinstance(bbox, str):
+        try:
+            bbox = json.loads(bbox)
+        except json.JSONDecodeError:
+            return None, None
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        w = float(bbox[2]) - float(bbox[0])
+        h = float(bbox[3]) - float(bbox[1])
+        return w, h
+    return None, None
+
+
+def _is_small_bbox(bbox: Any, min_px: int = MIN_IMAGE_PX) -> bool:
+    w, h = _get_bbox_size(bbox)
+    return w is not None and h is not None and (w < min_px or h < min_px)
+
 
 def _ensure_candidate(candidates: Dict[int, Dict[str, Any]],
                       image_id: int,
@@ -17,7 +88,7 @@ def _ensure_candidate(candidates: Dict[int, Dict[str, Any]],
         candidates[image_id] = {
             "image_id": image_id,
             "image_path": os.path.join(dir_path, file_name),
-            "metadata": json.loads(meta_raw) if meta_raw else {},
+            "metadata": _parse_metadata(meta_raw),
             "global_score": 0.0,
             "local_scores": [],
             "match_reasons": [],
@@ -32,11 +103,23 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
                          candidates: Dict[int, Dict[str, Any]],
                          image_record: Dict[str, Any],
                          raw_sim_floor: float,
-                         candidate_limit: int) -> None:
-    """Matches whole-image SigLIP 2 embeddings (1024-D / 768-D) combined with dominant color metadata."""
+                         candidate_limit: int) -> bool:
+    """Matches whole-image SigLIP 2 embeddings (1024-D / 768-D) combined with dominant color metadata.
+    Returns True if global search ran, False if skipped/ignored.
+    """
     global_vec = image_record.get("global_vector") or []
     if not global_vec:
-        return
+        return False
+
+    q_w, q_h = _get_image_size(image_record)
+    if _is_small_dimensions(q_w, q_h):
+        msg = (
+            f"[visual_scorer] Ignoring query global_image ({q_w}x{q_h} px < {MIN_IMAGE_PX} px); "
+            "scoring with local detections only."
+        )
+        logger.info(msg)
+        print(msg)
+        return False
 
     vec_dim = len(global_vec)
     query_colors = extract_color_terms(image_record.get("metadata"))
@@ -64,6 +147,15 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
     rows = con.execute(sql, [global_vec] + color_params + [candidate_limit]).fetchall()
 
     for img_id, d_path, f_name, meta_raw, g_sim, c_sim in rows:
+        full_path = os.path.join(d_path, f_name)
+        cand_w, cand_h = _get_image_size(meta_raw, full_path)
+        if _is_small_dimensions(cand_w, cand_h):
+            logger.info(
+                f"[visual_scorer] Ignoring candidate global_image '{f_name}' "
+                f"(image_id={img_id}, {cand_w}x{cand_h} px < {MIN_IMAGE_PX} px)."
+            )
+            continue
+
         raw_g = float(g_sim)
         if raw_g < raw_sim_floor:
             continue
@@ -77,6 +169,8 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
             entry = _ensure_candidate(candidates, img_id, d_path, f_name, meta_raw)
             entry["global_score"] = round(combined, 4)
             entry["match_reasons"].append(f"global_scene(raw={raw_g:.2f}, norm={norm_g:.2f}, color={c_sim:.2f})")
+
+    return True
 
 
 def _search_character(con: duckdb.DuckDBPyConnection,
@@ -194,6 +288,24 @@ def _search_character(con: duckdb.DuckDBPyConnection,
         params = [query_vec, char_sim_floor, candidate_limit]
 
     for img_id, d_path, f_name, meta_raw, det_id, bbox_raw, sim, bonus in con.execute(sql, params).fetchall():
+        full_path = os.path.join(d_path, f_name)
+        cand_w, cand_h = _get_image_size(meta_raw, full_path)
+        if _is_small_dimensions(cand_w, cand_h):
+            logger.info(
+                f"[visual_scorer] Ignoring candidate image '{f_name}' "
+                f"(image_id={img_id}, {cand_w}x{cand_h} px < {MIN_IMAGE_PX} px)."
+            )
+            continue
+
+        db_bbox = json.loads(bbox_raw)
+        if _is_small_bbox(db_bbox):
+            bw, bh = _get_bbox_size(db_bbox)
+            logger.info(
+                f"[visual_scorer] Ignoring small character local_image detection_id={det_id} "
+                f"in '{f_name}' ({bw:.0f}x{bh:.0f} px < {MIN_IMAGE_PX} px)."
+            )
+            continue
+
         raw_sim = float(sim)
         is_strong_char = raw_sim >= 0.60
 
@@ -216,7 +328,7 @@ def _search_character(con: duckdb.DuckDBPyConnection,
         entry["matched_detections"].append({
             "route": "character",
             "detection_id": det_id,
-            "bbox": json.loads(bbox_raw),
+            "bbox": db_bbox,
             "similarity": round(raw_sim, 4),
             "high_confidence": is_strong_char
         })
@@ -259,6 +371,24 @@ def _search_person(con: duckdb.DuckDBPyConnection,
     """
     rows = con.execute(sql, names + [candidate_limit]).fetchall()
     for img_id, d_path, f_name, meta_raw, det_id, bbox_raw, matched_names in rows:
+        full_path = os.path.join(d_path, f_name)
+        cand_w, cand_h = _get_image_size(meta_raw, full_path)
+        if _is_small_dimensions(cand_w, cand_h):
+            logger.info(
+                f"[visual_scorer] Ignoring candidate image '{f_name}' "
+                f"(image_id={img_id}, {cand_w}x{cand_h} px < {MIN_IMAGE_PX} px)."
+            )
+            continue
+
+        db_bbox = json.loads(bbox_raw)
+        if _is_small_bbox(db_bbox):
+            bw, bh = _get_bbox_size(db_bbox)
+            logger.info(
+                f"[visual_scorer] Ignoring small person local_image detection_id={det_id} "
+                f"in '{f_name}' ({bw:.0f}x{bh:.0f} px < {MIN_IMAGE_PX} px)."
+            )
+            continue
+
         best_arcface = max(identity_scores.get(n, 0.0) for n in matched_names)
         is_strong_face = best_arcface >= 0.60
 
@@ -280,7 +410,7 @@ def _search_person(con: duckdb.DuckDBPyConnection,
         entry["matched_detections"].append({
             "route": "person",
             "detection_id": det_id,
-            "bbox": json.loads(bbox_raw),
+            "bbox": db_bbox,
             "matched_identities": matched_names,
             "similarity": round(best_arcface, 4),
             "high_confidence": is_strong_face
@@ -298,9 +428,13 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
     if not local_vec:
         return
 
-    # Skip tiny query specks (< 48x48 px) that produce flat-color embedding collisions
+    # Skip tiny query crops (< 45x45 px) that produce flat-color embedding collisions
     bbox = obj.get("bbox") or [0, 0, 0, 0]
-    if len(bbox) == 4 and ((bbox[2] - bbox[0]) < 48 or (bbox[3] - bbox[1]) < 48):
+    if _is_small_bbox(bbox):
+        bw, bh = _get_bbox_size(bbox)
+        msg = f"[visual_scorer] Ignoring small query local_image crop ({bw:.0f}x{bh:.0f} px < {MIN_IMAGE_PX} px)."
+        logger.info(msg)
+        print(msg)
         return
 
     vec_dim = len(local_vec)
@@ -360,8 +494,22 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
     params = tag_params + [local_vec, raw_cat, norm_category, crop_sim_floor, candidate_limit]
 
     for img_id, d_path, f_name, meta_raw, det_id, bbox_raw, raw_o, t_cnt, c_bonus in con.execute(sql, params).fetchall():
+        full_path = os.path.join(d_path, f_name)
+        cand_w, cand_h = _get_image_size(meta_raw, full_path)
+        if _is_small_dimensions(cand_w, cand_h):
+            logger.info(
+                f"[visual_scorer] Ignoring candidate image '{f_name}' "
+                f"(image_id={img_id}, {cand_w}x{cand_h} px < {MIN_IMAGE_PX} px)."
+            )
+            continue
+
         db_bbox = json.loads(bbox_raw)
-        if len(db_bbox) == 4 and ((db_bbox[2] - db_bbox[0]) < 48 or (db_bbox[3] - db_bbox[1]) < 48):
+        if _is_small_bbox(db_bbox):
+            bw, bh = _get_bbox_size(db_bbox)
+            logger.info(
+                f"[visual_scorer] Ignoring small local_image detection_id={det_id} "
+                f"in '{f_name}' ({bw:.0f}x{bh:.0f} px < {MIN_IMAGE_PX} px)."
+            )
             continue
 
         raw_o = float(raw_o)
@@ -391,17 +539,34 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
                             candidate_limit: int) -> Dict[int, Dict[str, Any]]:
     """Runs Global Scene + all local object routes and aggregates scores per image_id."""
     candidates: Dict[int, Dict[str, Any]] = {}
-    has_global_query = bool(image_record.get("global_vector"))
 
-    _search_global_scene(con, candidates, image_record, raw_sim_floor, candidate_limit)
+    # Returns False when global_image is missing or < 45 px so local matches aren't diluted by a 0.0 global score
+    has_global_query = _search_global_scene(
+        con, candidates, image_record, raw_sim_floor, candidate_limit
+    )
 
+    valid_objects: List[Dict[str, Any]] = []
     for obj in extracted_objects:
         raw_cat = obj["category"].lower()
         s2_data = obj.get("stage2_result", {})
-        
+
+        # Ignore local detections smaller than 45 px on either side
+        bbox = obj.get("bbox")
+        if _is_small_bbox(bbox):
+            bw, bh = _get_bbox_size(bbox)
+            msg = (
+                f"[visual_scorer] Ignoring small local_image detection for '{raw_cat}' "
+                f"({bw:.0f}x{bh:.0f} px < {MIN_IMAGE_PX} px)."
+            )
+            logger.info(msg)
+            print(msg)
+            continue
+
         # Skip low-confidence 'nature' crops that often capture generic sky/foliage/terrain
         if raw_cat == "nature" and float(obj.get("confidence", 0.0)) < MIN_NATURE_CONFIDENCE:
             continue
+
+        valid_objects.append(obj)
 
         if raw_cat == "character":
             _search_character(con, candidates, s2_data, raw_sim_floor, candidate_limit)
@@ -410,14 +575,24 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
         else:
             _search_universal(con, candidates, obj, s2_data, raw_sim_floor, candidate_limit)
 
-    has_identity_query = any(
-            obj.get("category", "").lower() in ("person", "character")
-            for obj in extracted_objects
+    if not has_global_query and not valid_objects:
+        msg = (
+            f"[visual_scorer] Query global_image and all local_image crops were ignored "
+            f"(< {MIN_IMAGE_PX} px or invalid); returning 0 visual candidates."
         )
-    
+        logger.warning(msg)
+        print(msg)
+        return candidates
+
+    has_identity_query = any(
+        obj.get("category", "").lower() in ("person", "character")
+        for obj in valid_objects
+    )
+
     # Aggregate final visual_score per image:
     #   - High-confidence face/character (>= 80%): 75% local identity + 25% global scene
     #   - Standard objects/scenes: 70% global scene + 30% local crop
+    #   - If global_image was < 45 px (has_global_query=False): 100% local crop score
     for entry in candidates.values():
         local_scores = entry.pop("local_scores")
         high_conf_identity = entry.pop("high_conf_identity", False)
@@ -428,7 +603,7 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
             multi_obj_bonus = min(0.06, 0.02 * (len(local_scores) - 1))
 
             if high_conf_identity:
-                base = (0.75 * best_local) + (0.25 * global_score)
+                base = (0.75 * best_local) + (0.25 * global_score) if has_global_query else best_local
             elif has_global_query and has_identity_query:
                 # Query asked for a person/character, but this candidate had NO face/character match:
                 # dampen generic clothes/background crop influence

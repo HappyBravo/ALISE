@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import traceback
 import hashlib
-from typing import Tuple, List, Dict, Optional, Any
+from typing import Tuple, List, Dict, Optional, Any, Set
 
 import torch
 from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
@@ -22,12 +22,30 @@ from .stage1_image_metadata import get_visual_metadata
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+
 class OWLv2Pipeline:
     """
     Stage 1 Pipeline for Open-Vocabulary Object Detection using OWLv2 and SAHI.
     Dynamically routes images between Sliced (SAHI), Standard, and Magnified inference,
-    and provides SQLite persistence with SHA-256 deduplication and resume tracking.
+    expands compound text prompts into atomic queries, and provides SQLite persistence
+    with SHA-256 deduplication and resume tracking.
     """
+
+    # Primary foreground categories that represent main image subjects
+    FOREGROUND_CATEGORIES: Set[str] = {
+        "person", "character", "animal", "vehicle", "food"
+    }
+
+    # Common large-subject hyponyms to reinforce broad categories if absent from JSON
+    DEFAULT_CATEGORY_EXPANSIONS: Dict[str, List[str]] = {
+        "animal": [
+            "elephant", "lion", "tiger", "bear", "horse", "deer",
+            "monkey", "wolf", "fox", "cow", "sheep", "rabbit", "wildlife", "animal"
+        ],
+        "person": ["person", "human", "man", "woman", "child", "portrait"],
+        "character": ["anime character", "cartoon character", "game character", "cosplayer"],
+        "vehicle": ["car", "truck", "bus", "motorcycle", "bicycle", "airplane", "boat"],
+    }
 
     def __init__(self,
                  category_mapping: Dict[str, str],
@@ -36,11 +54,20 @@ class OWLv2Pipeline:
                  db_path: Optional[str] = None,
                  device: str = 'cuda',
                  visualize: Optional[bool] = False,
-                 mode: Optional[str] = None
+                 mode: Optional[str] = None,
+                 expand_compound_prompts: bool = True,
+                 prompt_chunk_size: int = 64
                  ):
-        self.category_mapping = category_mapping
-        self.categories = list(category_mapping.keys())
-        self.unique_short_categories = list(dict.fromkeys(category_mapping.values()))
+        self.raw_category_mapping = category_mapping
+        self.expand_compound_prompts = expand_compound_prompts
+        self.prompt_chunk_size = prompt_chunk_size
+
+        # Build atomic prompt -> clean_category lookup to prevent embedding dilution
+        self.category_mapping = self._build_atomic_prompt_mapping(
+            category_mapping, expand_compound=expand_compound_prompts
+        )
+        self.categories = list(self.category_mapping.keys())
+        self.unique_short_categories = list(dict.fromkeys(self.category_mapping.values()))
 
         self.model_id = model_id
         self.hf_cache_dir = hf_cache_dir
@@ -55,8 +82,42 @@ class OWLv2Pipeline:
         self.model = None
         self.processor = None
 
-        logger.info(f"Initializing Stage 1 OWLv2 Pipeline on {self.device}")
+        logger.info(
+            f"Initializing Stage 1 OWLv2 Pipeline on {self.device} "
+            f"({len(self.categories)} atomic prompts -> {len(self.unique_short_categories)} target classes)"
+        )
         self.load_model()
+
+    @classmethod
+    def _build_atomic_prompt_mapping(cls,
+                                     raw_mapping: Dict[str, str],
+                                     expand_compound: bool = True) -> Dict[str, str]:
+        """
+        Splits compound 'A or B or C' keys into individual single-concept queries
+        so CLIP/OWLv2 text embeddings are not diluted across unrelated nouns.
+        """
+        atomic_mapping: Dict[str, str] = {}
+
+        for prompt_key, target_label in raw_mapping.items():
+            if expand_compound and " or " in prompt_key.lower():
+                parts = [p.strip() for p in prompt_key.split(" or ") if p.strip()]
+            else:
+                parts = [prompt_key.strip()]
+
+            for part in parts:
+                if part and part not in atomic_mapping:
+                    atomic_mapping[part] = target_label
+
+        # Add high-value subject hyponyms for active target classes if not already present
+        if expand_compound:
+            active_targets = set(raw_mapping.values())
+            for target_label, extra_terms in cls.DEFAULT_CATEGORY_EXPANSIONS.items():
+                if target_label in active_targets:
+                    for term in extra_terms:
+                        if term not in atomic_mapping:
+                            atomic_mapping[term] = target_label
+
+        return atomic_mapping
 
     def load_model(self) -> None:
         """Initializes the Hugging Face OWLv2 model and processor."""
@@ -96,47 +157,126 @@ class OWLv2Pipeline:
 
     def _run_owlv2_pass(self,
                         pil_image: Image.Image,
-                        confidence_threshold: float
-                        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Runs the core OWLv2 forward pass on a single PIL image/slice."""
+                        confidence_threshold: float,
+                        prompt_subset: Optional[List[str]] = None
+                        ) -> Tuple[torch.Tensor, torch.Tensor, List[str]]:
+        """
+        Runs OWLv2 forward pass on a single PIL image/slice in manageable prompt chunks
+        to avoid prompt overload and VRAM spikes.
+        Returns: (boxes_cpu, scores_cpu, matched_prompt_strings)
+        """
         if self.model is None or self.processor is None:
             raise RuntimeError("Model is not loaded. Call load_model() first.")
 
+        active_prompts = prompt_subset if prompt_subset is not None else self.categories
+        if not active_prompts:
+            return torch.empty((0, 4)), torch.empty((0,)), []
+
         w, h = pil_image.size
-        inputs = self.processor(
-            images=pil_image,
-            text=[self.categories],
-            return_tensors="pt"
-        ).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-
         target_sizes = torch.tensor([(h, w)]).to(self.device)
-        results = self.processor.post_process_grounded_object_detection(
-            outputs,
-            target_sizes=target_sizes,
-            threshold=confidence_threshold
-        )[0]
+
+        all_boxes: List[torch.Tensor] = []
+        all_scores: List[torch.Tensor] = []
+        all_prompts: List[str] = []
+
+        for start_idx in range(0, len(active_prompts), self.prompt_chunk_size):
+            chunk_prompts = active_prompts[start_idx:start_idx + self.prompt_chunk_size]
+            inputs = self.processor(
+                images=pil_image,
+                text=[chunk_prompts],
+                return_tensors="pt"
+            ).to(self.device)
+
+            with torch.no_grad():
+                outputs = self.model(**inputs)
+
+            results = self.processor.post_process_grounded_object_detection(
+                outputs,
+                target_sizes=target_sizes,
+                threshold=confidence_threshold
+            )[0]
+
+            if len(results["boxes"]) > 0:
+                all_boxes.append(results["boxes"].cpu())
+                all_scores.append(results["scores"].cpu())
+                all_prompts.extend([chunk_prompts[idx.item()] for idx in results["labels"].cpu()])
+
+        if not all_boxes:
+            return torch.empty((0, 4)), torch.empty((0,)), []
 
         return (
-            results["boxes"].cpu(),
-            results["scores"].cpu(),
-            results["labels"].cpu()
+            torch.cat(all_boxes, dim=0),
+            torch.cat(all_scores, dim=0),
+            all_prompts
         )
+
+    def _filter_and_build_predictions(self,
+                                      boxes: torch.Tensor,
+                                      scores: torch.Tensor,
+                                      matched_prompts: List[str],
+                                      shift_x: float,
+                                      shift_y: float,
+                                      img_width: int,
+                                      img_height: int,
+                                      foreground_threshold: float,
+                                      background_threshold: float,
+                                      center_crop_bounds: Optional[Tuple[int, int]] = None
+                                      ) -> List[ObjectPrediction]:
+        """Applies category-aware confidence thresholds and converts boxes to SAHI ObjectPredictions."""
+        predictions: List[ObjectPrediction] = []
+
+        for box, score, prompt_str in zip(boxes, scores, matched_prompts):
+            conf = float(score.item())
+            cat_id, clean_category = self._resolve_category_from_prompt(prompt_str)
+
+            # Foreground subjects often score slightly lower when filling the frame
+            required_conf = (
+                foreground_threshold
+                if clean_category in self.FOREGROUND_CATEGORIES
+                else background_threshold
+            )
+            if conf < required_conf:
+                continue
+
+            xmin, ymin, xmax, ymax = box.tolist()
+
+            if center_crop_bounds is not None:
+                orig_w, orig_h = center_crop_bounds
+                center_x, center_y = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
+                if center_x > orig_w or center_y > orig_h:
+                    continue
+
+            s_xmin = max(0.0, min(float(img_width), xmin + shift_x))
+            s_ymin = max(0.0, min(float(img_height), ymin + shift_y))
+            s_xmax = max(0.0, min(float(img_width), xmax + shift_x))
+            s_ymax = max(0.0, min(float(img_height), ymax + shift_y))
+
+            if s_xmax <= s_xmin or s_ymax <= s_ymin:
+                continue
+
+            predictions.append(
+                self._create_sahi_pred(
+                    s_xmin, s_ymin, s_xmax, s_ymax,
+                    cat_id, clean_category, conf, img_height, img_width
+                )
+            )
+
+        return predictions
 
     def process_image(self,
                       image_path: str,
                       crop_dir: str = "",
                       annotation_dir: str = "",
                       visualize: bool = False,
-                      confidence_threshold: float = 0.15,
+                      confidence_threshold: float = 0.22,
+                      foreground_threshold: float = 0.14,
+                      enable_main_subject_fallback: bool = False,
                       max_data_loss: float = 0.20,
                       model_patch_dim: int = 960,
                       overlap_ratio: float = 0.2,
                       min_canvas_size: int = 480,
-                      bbox_merge_threshold: float = 0.4,
-                      bbox_merge_metric: str = "IOS",
+                      bbox_merge_threshold: float = 0.3,
+                      bbox_merge_metric: str = "IOU",
                       auto_save: bool = False,
                       file_hash: Optional[str] = None
                       ) -> Tuple[Optional[int], Dict[str, Any], List[Dict[str, Any]], Optional[Image.Image]]:
@@ -165,9 +305,11 @@ class OWLv2Pipeline:
         else:
             strategy = "STANDARD"
 
-        raw_predictions: List[ObjectPrediction] = []
+        min_pass_threshold = min(confidence_threshold, foreground_threshold)
+        full_image_predictions: List[ObjectPrediction] = []
+        tile_predictions: List[ObjectPrediction] = []
 
-        # TIER 1: Massive Images -> Modular SAHI Slicing
+        # TIER 1: Massive Images -> Modular SAHI Slicing + Full-Image Pass
         if strategy == "SAHI_SLICED":
             slice_result = slice_image(
                 image=image,
@@ -178,28 +320,31 @@ class OWLv2Pipeline:
             )
             logger.info(f"[{width}x{height}] Route: SAHI_SLICED ({len(slice_result.images)} tiles + 1 full pass)")
 
-            inference_queue = [(image, 0, 0)]
+            # 1. Full-image pass (captures large main objects spanning across multiple tiles)
+            boxes, scores, matched_prompts = self._run_owlv2_pass(image, min_pass_threshold)
+            full_image_predictions.extend(
+                self._filter_and_build_predictions(
+                    boxes, scores, matched_prompts,
+                    shift_x=0.0, shift_y=0.0,
+                    img_width=width, img_height=height,
+                    foreground_threshold=foreground_threshold,
+                    background_threshold=confidence_threshold
+                )
+            )
+
+            # 2. Sliced tiles pass (captures small/distant details)
             for slice_np, (shift_x, shift_y) in zip(slice_result.images, slice_result.starting_pixels):
-                inference_queue.append((Image.fromarray(slice_np), shift_x, shift_y))
-
-            for tile_img, shift_x, shift_y in inference_queue:
-                boxes, scores, label_ids = self._run_owlv2_pass(tile_img, confidence_threshold)
-
-                for box, score, label_id in zip(boxes, scores, label_ids):
-                    cat_id, clean_category = self._resolve_category(label_id.item())
-                    xmin, ymin, xmax, ymax = box.tolist()
-
-                    s_xmin = max(0.0, min(float(width), xmin + shift_x))
-                    s_ymin = max(0.0, min(float(height), ymin + shift_y))
-                    s_xmax = max(0.0, min(float(width), xmax + shift_x))
-                    s_ymax = max(0.0, min(float(height), ymax + shift_y))
-
-                    if s_xmax <= s_xmin or s_ymax <= s_ymin:
-                        continue
-
-                    raw_predictions.append(
-                        self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width)
+                tile_img = Image.fromarray(slice_np)
+                boxes, scores, matched_prompts = self._run_owlv2_pass(tile_img, min_pass_threshold)
+                tile_predictions.extend(
+                    self._filter_and_build_predictions(
+                        boxes, scores, matched_prompts,
+                        shift_x=float(shift_x), shift_y=float(shift_y),
+                        img_width=width, img_height=height,
+                        foreground_threshold=foreground_threshold,
+                        background_threshold=confidence_threshold
                     )
+                )
 
         # TIER 2: Tiny Images -> Controlled Magnification
         elif strategy == "CONTROLLED_MAGNIFICATION":
@@ -209,40 +354,63 @@ class OWLv2Pipeline:
             canvas = Image.new("RGB", (canvas_w, canvas_h), color=(128, 128, 128))
             canvas.paste(image, (0, 0))
 
-            boxes, scores, label_ids = self._run_owlv2_pass(canvas, confidence_threshold)
-
-            for box, score, label_id in zip(boxes, scores, label_ids):
-                xmin, ymin, xmax, ymax = box.tolist()
-                center_x, center_y = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
-
-                if center_x <= width and center_y <= height:
-                    cat_id, clean_category = self._resolve_category(label_id.item())
-                    s_xmin, s_ymin = max(0.0, xmin), max(0.0, ymin)
-                    s_xmax, s_ymax = min(float(width), xmax), min(float(height), ymax)
-
-                    if s_xmax > s_xmin and s_ymax > s_ymin:
-                        raw_predictions.append(
-                            self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width)
-                        )
+            boxes, scores, matched_prompts = self._run_owlv2_pass(canvas, min_pass_threshold)
+            full_image_predictions.extend(
+                self._filter_and_build_predictions(
+                    boxes, scores, matched_prompts,
+                    shift_x=0.0, shift_y=0.0,
+                    img_width=width, img_height=height,
+                    foreground_threshold=foreground_threshold,
+                    background_threshold=confidence_threshold,
+                    center_crop_bounds=(width, height)
+                )
+            )
 
         # TIER 3: Optimal Size Images -> Standard Inference
         elif strategy == "STANDARD":
             logger.info(f"[{width}x{height}] Route: STANDARD")
-            boxes, scores, label_ids = self._run_owlv2_pass(image, confidence_threshold)
+            boxes, scores, matched_prompts = self._run_owlv2_pass(image, min_pass_threshold)
+            full_image_predictions.extend(
+                self._filter_and_build_predictions(
+                    boxes, scores, matched_prompts,
+                    shift_x=0.0, shift_y=0.0,
+                    img_width=width, img_height=height,
+                    foreground_threshold=foreground_threshold,
+                    background_threshold=confidence_threshold
+                )
+            )
 
-            for box, score, label_id in zip(boxes, scores, label_ids):
-                cat_id, clean_category = self._resolve_category(label_id.item())
-                xmin, ymin, xmax, ymax = box.tolist()
-
-                s_xmin, s_ymin = max(0.0, xmin), max(0.0, ymin)
-                s_xmax, s_ymax = min(float(width), xmax), min(float(height), ymax)
-
-                if s_xmax > s_xmin and s_ymax > s_ymin:
-                    raw_predictions.append(
-                        self._create_sahi_pred(s_xmin, s_ymin, s_xmax, s_ymax, cat_id, clean_category, score.item(), height, width)
+        # Main-Subject Fallback Pass: if no primary foreground subject was found, retry at lower threshold
+        has_foreground = any(
+            pred.category.name in self.FOREGROUND_CATEGORIES
+            for pred in (full_image_predictions + tile_predictions)
+        )
+        if enable_main_subject_fallback and not has_foreground:
+            fg_prompts = [
+                p for p, cat in self.category_mapping.items()
+                if cat in self.FOREGROUND_CATEGORIES
+            ]
+            if fg_prompts:
+                fallback_thresh = max(0.06, foreground_threshold * 0.7)
+                logger.info(
+                    f"No primary foreground subject detected in '{image_file_name}'. "
+                    f"Running main-subject fallback pass (threshold={fallback_thresh:.2f})..."
+                )
+                fb_boxes, fb_scores, fb_prompts = self._run_owlv2_pass(
+                    image, fallback_thresh, prompt_subset=fg_prompts
+                )
+                full_image_predictions.extend(
+                    self._filter_and_build_predictions(
+                        fb_boxes, fb_scores, fb_prompts,
+                        shift_x=0.0, shift_y=0.0,
+                        img_width=width, img_height=height,
+                        foreground_threshold=fallback_thresh,
+                        background_threshold=confidence_threshold
                     )
+                )
 
-        # SAHI Non-Maximum Merging (NMM)
+        # Merge full-image and tile predictions using IOU (prevents partial tiles from swallowing whole objects)
+        raw_predictions = full_image_predictions + tile_predictions
         if len(raw_predictions) > 1:
             postprocessor = NMMPostprocess(
                 match_threshold=bbox_merge_threshold,
@@ -285,8 +453,12 @@ class OWLv2Pipeline:
             if visualize:
                 draw.rectangle([xmin, ymin, xmax, ymax], outline="cyan", width=3)
                 label_text = f"{clean_category} ({conf_value:.2f})"
-                draw.rectangle([xmin, max(0, ymin - 15), xmin + 120, ymin], fill="cyan")
-                draw.text((xmin + 5, max(0, ymin - 13)), label_text, fill="black", font=font)
+                text_bbox = draw.textbbox((0, 0), label_text, font=font)
+                text_w = text_bbox[2] - text_bbox[0]
+                text_h = text_bbox[3] - text_bbox[1]
+                label_top = max(0, ymin - text_h - 6)
+                draw.rectangle([xmin, label_top, xmin + text_w + 10, label_top + text_h + 6], fill="cyan")
+                draw.text((xmin + 5, label_top + 2), label_text, fill="black", font=font)
 
                 if crop_dir and os.path.exists(crop_dir):
                     crop_name = f"{image_file_name}_crop_{idx}_{clean_category}_con_{conf_value:.2f}.png"
@@ -388,8 +560,8 @@ class OWLv2Pipeline:
     def filter_unprocessed_files(db_path: str, file_paths: List[str]) -> Tuple[List[Tuple[str, str]], int]:
         """
         Checks candidate files against SQLite by SHA-256 hash:
-          - Skips files already marked is_processed = 1.
-          - Purges incomplete rows (is_processed = 0) so interrupted files re-ingest cleanly.
+        - Skips files already marked is_processed = 1.
+        - Purges incomplete rows (is_processed = 0) so interrupted files re-ingest cleanly.
         Returns: ([(file_path, file_hash), ...], skipped_count)
         """
         OWLv2Pipeline.ensure_tracking_schema(db_path)
@@ -404,7 +576,6 @@ class OWLv2Pipeline:
             for path in file_paths:
                 file_hash = OWLv2Pipeline.compute_file_hash(path)
 
-                # Skip duplicate copies within the same batch
                 if file_hash in seen_batch_hashes:
                     skipped_count += 1
                     continue
@@ -422,7 +593,6 @@ class OWLv2Pipeline:
                         skipped_count += 1
                         continue
 
-                    # Interrupted previous run: purge partial row + cascaded detections/tags
                     logger.warning(
                         f"Found incomplete record (image_id={existing_id}) for '{os.path.basename(path)}'. "
                         "Cleaning up and re-queuing..."
@@ -506,8 +676,7 @@ class OWLv2Pipeline:
         logger.info(f"Saved Image_ID {image_id} with {len(objects_found)} detections to SQLite.")
         return image_id, objects_found
 
-    def _resolve_category(self, label_id: int) -> Tuple[int, str]:
-        matched_prompt = self.categories[label_id]
+    def _resolve_category_from_prompt(self, matched_prompt: str) -> Tuple[int, str]:
         clean_category = self.category_mapping[matched_prompt]
         return self.unique_short_categories.index(clean_category), clean_category
 

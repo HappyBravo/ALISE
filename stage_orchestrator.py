@@ -1,4 +1,7 @@
 import os
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
 import gc
 import json
 import logging
@@ -87,7 +90,8 @@ class ALICE_Orchestrator:
                           store_in_db: bool,
                           file_hash_map: Optional[Dict[str, str]] = None,
                           text_query: Optional[str] = None,
-                          confidence_threshold: float = 0.15,
+                          confidence_threshold: float = 0.22,
+                          foreground_threshold = 0.14,
                           visualize: bool = False,
                           bbox_merge_threshold: float = 0.25,
                           crop_dir: Optional[str] = '',
@@ -128,12 +132,13 @@ class ALICE_Orchestrator:
                     _check_cancelled(cancel_event, "Stage1 : processing image")
                     _, metadata, objects_found, _ = stage1.process_image(
                         image_path=img_path,
-                        visualize=visualize,
-                        confidence_threshold=confidence_threshold,
-                        bbox_merge_threshold=bbox_merge_threshold,
-                        bbox_merge_metric="IOS",
                         crop_dir=crop_dir if store_in_db else "",
                         annotation_dir=annotation_dir if store_in_db else "",
+                        visualize=visualize,
+                        confidence_threshold=confidence_threshold,
+                        foreground_threshold=foreground_threshold,
+                        bbox_merge_threshold=bbox_merge_threshold,
+                        bbox_merge_metric="IOU",
                         auto_save=False
                     )
                     staged_images.append({
@@ -479,7 +484,7 @@ class ALICE_Orchestrator:
                          confidence_threshold: float = 0.15,
                          visualize: bool = False,
                          bbox_merge_threshold: float = 0.25,
-                         batch_size: int = 50,
+                         batch_size: int = 100,
                          verbose: bool = False) -> List[Dict[str, Any]]:
         """
         Ingests a directory of images in incremental chunks (`batch_size`).
@@ -673,7 +678,7 @@ if __name__ == "__main__":
 
     # Toggle: "ingest", "image_search", "text_search", "hybrid_search"
     RUN_MODE = "ingest"
-    RUN_MODE = "image_search"
+    # RUN_MODE = "image_search"
     # RUN_MODE = "text_search"
     # RUN_MODE = "hybrid_search"
 
@@ -690,17 +695,40 @@ if __name__ == "__main__":
         visualize=(RUN_MODE == "ingest")
     )
     results = {}
+    # if RUN_MODE == "ingest":
+    #     orchestrator.ingest_directory(
+    #         image_dir=IMAGE_DIR,
+    #         crop_dir=CROP_DIR,
+    #         face_crop_dir=FACE_CROP_DIR,
+    #         annotation_dir=ANNOTATION_DIR,
+    #         confidence_threshold=0.15,
+    #         visualize=True,
+    #         bbox_merge_threshold=0.25,
+    #         verbose=True
+    #     )
     if RUN_MODE == "ingest":
-        orchestrator.ingest_directory(
-            image_dir=IMAGE_DIR,
-            crop_dir=CROP_DIR,
-            face_crop_dir=FACE_CROP_DIR,
-            annotation_dir=ANNOTATION_DIR,
-            confidence_threshold=0.15,
-            visualize=True,
-            bbox_merge_threshold=0.25,
-            verbose=True
-        )
+        # INGESTING TRAINING DATASET
+        TRAIN_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "training_data")
+        SHARED_CROP_DIR = os.path.join(TRAIN_ROOT, "_artifacts", "cropped")
+        SHARED_FACE_DIR = os.path.join(SHARED_CROP_DIR, "faces")
+        SHARED_ANN_DIR = os.path.join(TRAIN_ROOT, "_artifacts", "annotations")
+
+        for entry in sorted(os.listdir(TRAIN_ROOT)):
+            cat_dir = os.path.join(TRAIN_ROOT, entry)
+            if not os.path.isdir(cat_dir) or entry.startswith("_"):
+                continue
+
+            print(f"\n>>> Ingesting category folder: {entry}")
+            orchestrator.ingest_directory(
+                image_dir=cat_dir,
+                crop_dir=SHARED_CROP_DIR,
+                face_crop_dir=SHARED_FACE_DIR,
+                annotation_dir=SHARED_ANN_DIR,
+                confidence_threshold=0.15,
+                visualize=True,
+                bbox_merge_threshold=0.25,
+                verbose=True
+            )
     elif RUN_MODE == "image_search":
         results = orchestrator.multimodal_search(
             query_image_path=os.path.join(IMAGE_DIR, "ai_for_query.jpg"),

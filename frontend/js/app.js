@@ -35,8 +35,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const modalTags = document.getElementById('modal-tags');
     const modalFileLink = document.getElementById('modal-file-link');
     const modalRealImage = document.getElementById('modal-real-image');
-    const modalMockImage = document.getElementById('modal-moc   k-image');
-
+    const modalMockImage = document.getElementById('modal-mock-image');
     const modalCharacters = document.getElementById('modal-characters');
     const modalPersons = document.getElementById('modal-persons');
 
@@ -57,6 +56,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const valTextWeight = document.getElementById('val-text-weight');
     const valDetConf = document.getElementById('val-det-conf');
 
+    // --- Parameter Group Containers & Badges ---
+    const groupGeneral = document.getElementById('group-general');
+    const groupImage = document.getElementById('group-image');
+    const groupTextHybrid = document.getElementById('group-text-hybrid');
+
+    const badgeGeneral = document.getElementById('badge-general');
+    const badgeImage = document.getElementById('badge-image');
+    const badgeTextHybrid = document.getElementById('badge-text-hybrid');
+
+    const rowRequireText = document.getElementById('row-require-text');
+    const rowImageWeight = document.getElementById('row-image-weight');
+    const rowTextWeight = document.getElementById('row-text-weight');
+
     const DEFAULT_PARAMS = {
         min_score: 0.45,
         top_k: 12,
@@ -67,10 +79,13 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // --- State Tracking & Backend Variables ---
-    const TEST_MODE = false; // Set to true for offline UI/layout testing
+    const TEST_MODE = false ; // Set to true for offline UI/layout testing
+
     let lastSearchQuery = "";
     let lastImageName = "";
+    let lastSearchParamsKey = "";
     let hasPreviousResults = false;
+    let isSearchingNow = false;
     let activeModalCard = null;
 
     let loadingInterval;
@@ -122,7 +137,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) {
             console.error("Could not load background image", error);
-            setParamsDisabled(false);
         }
     }
 
@@ -192,9 +206,63 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
     /* ==========================================================================
-       2. INPUT PANEL LOGIC (Stage 1)
+       2. INPUT PANEL & PARAMETER AVAILABILITY LOGIC (Stage 1)
        ========================================================================== */
-function getSearchParams() {
+
+    function syncParamAvailability() {
+        const hasText = searchBox.value.trim().length > 0;
+        const hasImage = fileInput.files.length > 0;
+        const hasAny = hasText || hasImage;
+        const isHybrid = hasText && hasImage;
+
+        // Lock all parameter controls while a search request is actively running
+        if (isSearchingNow) {
+            [
+                paramMinScore, paramTopK, paramImageWeight,
+                paramTextWeight, paramDetConf, paramRequireText, resetParamsBtn,
+            ].forEach(el => { el.disabled = true; });
+            return;
+        }
+
+        // 1. General group: active whenever image OR text is present
+        paramMinScore.disabled = !hasAny;
+        paramTopK.disabled = !hasAny;
+        groupGeneral.classList.toggle('is-locked', !hasAny);
+        groupGeneral.classList.toggle('is-active', hasAny);
+        badgeGeneral.textContent = hasAny ? 'Active' : 'Add image or text';
+
+        // 2. Image group: active ONLY when an image is uploaded
+        paramDetConf.disabled = !hasImage;
+        groupImage.classList.toggle('is-locked', !hasImage);
+        groupImage.classList.toggle('is-active', hasImage);
+        badgeImage.textContent = hasImage ? 'Active' : 'Requires image';
+
+        // 3. Text & Hybrid group:
+        //    - Must Match Text Query: active whenever text is entered
+        //    - Image/Text Priority weights: active ONLY when BOTH image & text are present
+        paramRequireText.disabled = !hasText;
+        rowRequireText.classList.toggle('is-disabled', !hasText);
+
+        paramImageWeight.disabled = !isHybrid;
+        paramTextWeight.disabled = !isHybrid;
+        rowImageWeight.classList.toggle('is-disabled', !isHybrid);
+        rowTextWeight.classList.toggle('is-disabled', !isHybrid);
+
+        groupTextHybrid.classList.toggle('is-locked', !hasText);
+        groupTextHybrid.classList.toggle('is-active', hasText);
+        badgeTextHybrid.textContent = isHybrid
+            ? 'Hybrid active'
+            : (hasText ? 'Text active · +image for weights' : 'Requires text');
+
+        resetParamsBtn.disabled = !hasAny;
+    }
+
+    function setParamsDisabled(disabled) {
+        isSearchingNow = Boolean(disabled);
+        syncParamAvailability();
+    }
+
+    function getSearchParams() {
         return {
             min_score: parseFloat(paramMinScore.value),
             top_k: parseInt(paramTopK.value, 10),
@@ -203,13 +271,6 @@ function getSearchParams() {
             detection_confidence: parseFloat(paramDetConf.value),
             require_text_match: paramRequireText.checked,
         };
-    }
-
-    function setParamsDisabled(disabled) {
-        [
-            paramMinScore, paramTopK, paramImageWeight,
-            paramTextWeight, paramDetConf, paramRequireText, resetParamsBtn,
-        ].forEach(el => { el.disabled = disabled; });
     }
 
     function updateParamLabels() {
@@ -263,8 +324,8 @@ function getSearchParams() {
     });
 
     updateParamLabels();
+    syncParamAvailability();
 
-    // checkReenableSearch to also detect parameter changes
     function checkReenableSearch() {
         if (appContainer.classList.contains('is-searching') && cancelBtn.style.display === 'none') {
             const currentQuery = searchBox.value.trim().toLowerCase();
@@ -290,6 +351,7 @@ function getSearchParams() {
         const maxHeightLimit = window.innerHeight * 0.4;
         this.style.overflowY = (this.scrollHeight >= maxHeightLimit) ? 'auto' : 'hidden';
 
+        syncParamAvailability();
         checkReenableSearch();
     });
 
@@ -310,6 +372,7 @@ function getSearchParams() {
         if (e.dataTransfer.files.length > 0) {
             fileInput.files = e.dataTransfer.files;
             showPreview(fileInput.files[0]);
+            syncParamAvailability();
             checkReenableSearch();
         }
     });
@@ -317,6 +380,7 @@ function getSearchParams() {
     fileInput.addEventListener('change', function () {
         if (this.files.length > 0) {
             showPreview(this.files[0]);
+            syncParamAvailability();
             checkReenableSearch();
         }
     });
@@ -340,6 +404,7 @@ function getSearchParams() {
                 dropZone.classList.remove('input-error');
             }, 500);
             fileInput.value = '';
+            syncParamAvailability();
         }
     }
 
@@ -349,6 +414,7 @@ function getSearchParams() {
         imagePreview.src = '';
         imagePreviewContainer.style.display = 'none';
         dropMessage.style.display = 'block';
+        syncParamAvailability();
         checkReenableSearch();
     });
 
@@ -391,7 +457,6 @@ function getSearchParams() {
         if (!fileInput.value && !searchBox.value.trim()) {
             searchBox.classList.add('input-error');
             dropZone.classList.add('input-error');
-            setParamsDisabled(true);
             setTimeout(() => {
                 searchBox.classList.remove('input-error');
                 dropZone.classList.remove('input-error');
@@ -399,10 +464,11 @@ function getSearchParams() {
             return;
         }
 
-        // Lock inputs during search
+        // Lock inputs & parameters during active search
         searchBox.disabled = true;
         dropZone.classList.add('disabled-zone');
         clearImageBtn.style.display = 'none';
+        setParamsDisabled(true);
 
         // Transition UI to Stage 2 (Loading)
         appContainer.classList.add('is-searching');
@@ -443,6 +509,7 @@ function getSearchParams() {
             lastImageName = fileInput.files.length > 0 ? fileInput.files[0].name : "";
             hasPreviousResults = true;
             lastSearchParamsKey = JSON.stringify(getSearchParams());
+
             setParamsDisabled(false);
             checkReenableSearch();
         };
@@ -480,7 +547,7 @@ function getSearchParams() {
         formData.append('text_weight', String(params.text_weight));
         formData.append('detection_confidence', String(params.detection_confidence));
         formData.append('require_text_match', String(params.require_text_match));
-        
+
         if (fileInput.files.length > 0) {
             formData.append('image', fileInput.files[0]);
         }
@@ -529,7 +596,6 @@ function getSearchParams() {
     cancelBtn.addEventListener('click', () => {
         clearTimeout(mockFetchTimer);
         clearInterval(loadingInterval);
-        setParamsDisabled(false);
 
         if (activeAbortController) {
             activeAbortController.abort();
@@ -537,15 +603,14 @@ function getSearchParams() {
         if (activeSearchId) {
             fetch(`/api/search/cancel/${encodeURIComponent(activeSearchId)}`, {
                 method: 'POST',
-            }).catch(() => {
-                setParamsDisabled(false);
-            });
+            }).catch(() => {});
         }
 
-        // Unlock inputs
+        // Unlock inputs & re-evaluate parameter availability
         searchBox.disabled = false;
         dropZone.classList.remove('disabled-zone');
         if (fileInput.files.length > 0) clearImageBtn.style.display = 'flex';
+        setParamsDisabled(false);
 
         cancelBtn.style.display = 'none';
 
@@ -569,10 +634,10 @@ function getSearchParams() {
         imagePreview.src = '';
         imagePreviewContainer.style.display = 'none';
         dropMessage.style.display = 'block';
-        lastSearchParamsKey = "";
 
         lastSearchQuery = "";
         lastImageName = "";
+        lastSearchParamsKey = "";
         hasPreviousResults = false;
         masonryGrid.innerHTML = '';
 
@@ -628,7 +693,7 @@ function getSearchParams() {
 
     editDetailsBtn.addEventListener('click', () => {
         [modalDescription, modalTags, modalCharacters, modalPersons].forEach(el => {
-            el.removeAttribute('readonly');
+            if (el) el.removeAttribute('readonly');
         });
         modalDescription.focus();
         editDetailsBtn.style.display = 'none';
@@ -638,8 +703,8 @@ function getSearchParams() {
     saveDetailsBtn.addEventListener('click', async () => {
         const updatedDesc = modalDescription.value;
         const updatedTags = modalTags.value;
-        const updatedCharacters = modalCharacters.value;
-        const updatedPersons = modalPersons.value;
+        const updatedCharacters = modalCharacters ? modalCharacters.value : '';
+        const updatedPersons = modalPersons ? modalPersons.value : '';
 
         let originalPersonIdentities = [];
         try {
@@ -671,8 +736,8 @@ function getSearchParams() {
                 activeModalCard.dataset.personIdentities = JSON.stringify(saved.person_identities || []);
 
                 modalTags.value = activeModalCard.dataset.tags;
-                modalCharacters.value = activeModalCard.dataset.characters;
-                modalPersons.value = activeModalCard.dataset.persons;
+                if (modalCharacters) modalCharacters.value = activeModalCard.dataset.characters;
+                if (modalPersons) modalPersons.value = activeModalCard.dataset.persons;
             } catch (err) {
                 console.error('Failed to save metadata:', err);
                 return;
@@ -689,7 +754,7 @@ function getSearchParams() {
 
     function makeFieldsReadOnly() {
         [modalDescription, modalTags, modalCharacters, modalPersons].forEach(el => {
-            el.setAttribute('readonly', true);
+            if (el) el.setAttribute('readonly', true);
         });
         editDetailsBtn.style.display = 'block';
         saveDetailsBtn.style.display = 'none';
@@ -707,68 +772,27 @@ function getSearchParams() {
         }
     });
 
-    editDetailsBtn.addEventListener('click', () => {
-        modalDescription.removeAttribute('readonly');
-        modalTags.removeAttribute('readonly');
-        modalDescription.focus();
-        editDetailsBtn.style.display = 'none';
-        saveDetailsBtn.style.display = 'block';
-    });
-
-    saveDetailsBtn.addEventListener('click', async () => {
-        const updatedDesc = modalDescription.value;
-        const updatedTags = modalTags.value;
-
-        if (!TEST_MODE && activeModalCard && activeModalCard.dataset.id) {
-            try {
-                const res = await fetch(`/api/images/${encodeURIComponent(activeModalCard.dataset.id)}`, {
-                    method: 'PATCH',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        description: updatedDesc,
-                        tags: updatedTags,
-                    }),
-                });
-                if (!res.ok) throw new Error(`Save failed: ${res.status}`);
-            } catch (err) {
-                console.error('Failed to save metadata:', err);
-                setParamsDisabled(false);
-                return;
-            }
-        }
-
-        if (activeModalCard) {
-            activeModalCard.dataset.description = updatedDesc;
-            activeModalCard.dataset.tags = updatedTags;
-        }
-
-        makeFieldsReadOnly();
-    });
-
-    function makeFieldsReadOnly() {
-        modalDescription.setAttribute('readonly', true);
-        modalTags.setAttribute('readonly', true);
-        editDetailsBtn.style.display = 'block';
-        saveDetailsBtn.style.display = 'none';
-    }
 
     /* ==========================================================================
        6. MOBILE "BACK TO TOP" HELPER
        ========================================================================== */
     const backToTopBtn = document.getElementById('back-to-top');
 
-    window.addEventListener('scroll', () => {
-        if (window.innerWidth <= 768) {
-            const scrollBottom = document.documentElement.scrollHeight - window.innerHeight - window.scrollY;
-            if (scrollBottom < 300) {
-                backToTopBtn.classList.add('visible');
-            } else {
-                backToTopBtn.classList.remove('visible');
-            }
+    function updateBackToTopVisibility() {
+        const isMobile = window.innerWidth <= 768;
+        const scrolledDownEnough = window.scrollY > 250;
+        const hasScrollableContent = document.documentElement.scrollHeight > window.innerHeight + 200;
+
+        if (isMobile && scrolledDownEnough && hasScrollableContent) {
+            backToTopBtn.classList.add('visible');
         } else {
             backToTopBtn.classList.remove('visible');
         }
-    });
+    }
+
+    window.addEventListener('scroll', updateBackToTopVisibility, { passive: true });
+    window.addEventListener('resize', updateBackToTopVisibility);
+    updateBackToTopVisibility();
 
     backToTopBtn.addEventListener('click', () => {
         window.scrollTo({
@@ -776,5 +800,4 @@ function getSearchParams() {
             behavior: 'smooth'
         });
     });
-
 });

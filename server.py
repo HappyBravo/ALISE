@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from stage_orchestrator import ALICE_Orchestrator
+from curation_router import router as curation_router
 
 # --- Paths & Config ---
 config = dotenv_values(".env")
@@ -76,6 +77,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
+app.include_router(curation_router)
 
 
 class MetadataUpdate(BaseModel):

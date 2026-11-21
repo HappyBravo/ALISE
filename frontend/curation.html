@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ALICE Dataset Curation &amp; Identity Manager</title>
+  <link rel="stylesheet" href="/static/css/curation.css" />
+</head>
+<body>
+  <!-- Ambient Blurred Background Layer (Toggleable from Top Bar) -->
+  <div id="bg-wallpaper" class="bg-wallpaper"></div>
+
+  <!-- Initial Animated Loading Screen -->
+  <div id="boot-loader" class="boot-loader">
+    <div class="loader-card">
+      <div class="pulse-ring"></div>
+      <div class="loader-title">Loading ALICE Dataset...</div>
+      <div id="boot-status" class="loader-sub">Indexing categories &amp; clusters</div>
+    </div>
+  </div>
+
+  <!-- Modern Top Navigation & Controls Bar -->
+  <header id="top-bar" class="top-bar">
+    <div class="top-bar-left">
+      <a href="/" class="back-main-btn" title="Return to Main ALICE Search UI">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="19" y1="12" x2="5" y2="12"></line>
+          <polyline points="12 19 5 12 12 5"></polyline>
+        </svg>
+        <span>Search UI</span>
+      </a>
+      <div class="brand-badge">
+        <span class="brand-dot"></span>
+        <span>ALICE · Dataset Curation</span>
+      </div>
+    </div>
+
+    <div class="top-bar-right">
+      <!-- Wallpaper Toggle Button (Matches Main UI) -->
+      <button id="bg-toggle-btn" class="icon-btn" type="button" title="Toggle Wallpaper">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+          <circle cx="8.5" cy="8.5" r="1.5"></circle>
+          <polyline points="21 15 16 10 5 21"></polyline>
+        </svg>
+      </button>
+
+      <!-- Sliding Pill Theme Toggle (Matches Main UI) -->
+      <div class="theme-toggle" id="theme-toggle">
+        <div class="slide-bg" id="slide-bg"></div>
+
+        <button type="button" class="theme-btn" data-theme-val="auto" title="System Auto">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+            <line x1="8" y1="21" x2="16" y2="21"></line>
+            <line x1="12" y1="17" x2="12" y2="21"></line>
+          </svg>
+        </button>
+
+        <button type="button" class="theme-btn" data-theme-val="light" title="Light Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+        </button>
+
+        <button type="button" class="theme-btn" data-theme-val="dark" title="Dark Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Workspace Below Top Bar -->
+  <div id="workspace" class="workspace">
+    <!-- Left Sidebar (15% - 30% width, collapsible) -->
+    <aside id="sidebar" class="panel-left">
+      <div id="filters">
+        <div class="filter-stack">
+          <select id="cat-filter">
+            <option value="">All Categories</option>
+          </select>
+          <label class="checkbox-label">
+            <input type="checkbox" id="unnamed-filter" />
+            Unnamed clusters only
+          </label>
+        </div>
+
+        <!-- Search Input + Ranked Tag Autocomplete -->
+        <div class="search-wrap">
+          <div class="row no-margin">
+            <input id="search-input" autocomplete="off" placeholder="Search file, tag, OCR..." />
+            <button id="search-btn" class="secondary">Go</button>
+          </div>
+          <div id="tag-suggestions" class="suggestions-dropdown hidden"></div>
+        </div>
+
+        <!-- Expandable Parameters Section (Distinct Shade) -->
+        <details id="params-drawer" class="expandable-drawer">
+          <summary class="drawer-summary">
+            <span>Parameters</span>
+            <span class="chevron">▸</span>
+          </summary>
+          <div class="drawer-body">
+            <div class="param-item">
+              <div class="param-label-row">
+                <label for="min-bbox-input">Min BBox Size (px)</label>
+                <span id="min-bbox-val" class="param-val">30px</span>
+              </div>
+              <input id="min-bbox-input" type="number" min="0" max="500" step="5" value="30" />
+            </div>
+
+            <div class="param-item">
+              <label class="checkbox-label">
+                <input type="checkbox" id="spotlight-toggle" checked />
+                Spotlight selected box
+              </label>
+            </div>
+
+            <div class="param-item">
+              <div class="param-label-row">
+                <label for="dim-opacity-input">Outside Dimming</label>
+                <span id="dim-opacity-val" class="param-val">55%</span>
+              </div>
+              <input id="dim-opacity-input" type="range" min="0" max="85" step="5" value="55" />
+            </div>
+
+            <!-- Opacity of Other BBoxes When One Is Selected -->
+            <div class="param-item">
+              <div class="param-label-row">
+                <label for="other-bbox-opacity-input">Other BBox Opacity</label>
+                <span id="other-bbox-opacity-val" class="param-val">15%</span>
+              </div>
+              <input id="other-bbox-opacity-input" type="range" min="0" max="100" step="5" value="15" />
+            </div>
+          </div>
+        </details>
+
+        <!-- Expandable Batch Rename Identity Cluster Section (Distinct Shade) -->
+        <details id="rename-drawer" class="expandable-drawer">
+          <summary class="drawer-summary">
+            <span>Rename Identity Cluster</span>
+            <span class="chevron">▸</span>
+          </summary>
+          <div class="drawer-body">
+            <p class="subtext">Batch-renames across all matching images in SQLite &amp; Face Vault.</p>
+            <div id="unknown-clusters-bar" class="cluster-chips"></div>
+            <select id="cluster-type">
+              <option value="person_identity">Person (Face Vault)</option>
+              <option value="character">Character (Tags)</option>
+            </select>
+            <input id="old-id-input" placeholder="Current tag (e.g. unknown_face_01)" />
+            <div class="row no-margin">
+              <input id="new-id-input" placeholder="New name (e.g. bill_gates)" />
+              <button id="rename-btn">Rename</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="pager-row">
+          <span id="total-label">Loading...</span>
+          <div class="pager-btns">
+            <button id="prev-btn" class="secondary small">Prev</button>
+            <button id="next-btn" class="secondary small">Next</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="thumb-list" class="modern-scroll"></div>
+    </aside>
+
+    <!-- Left Sidebar Right-Edge Resizer & Collapse Button -->
+    <div id="left-resizer" class="edge-resizer" title="Drag to resize left panel (15%–30%)">
+      <button id="toggle-left-btn" class="edge-toggle-btn" title="Hide/Show Left Panel">◀</button>
+    </div>
+
+    <!-- Center Image Viewer -->
+    <main id="main">
+      <section id="viewer">
+        <div id="viewer-loader" class="viewer-loader hidden">
+          <div class="spinner-sm"></div>
+        </div>
+        <div id="canvas-wrap">
+          <img id="preview-img" alt="Selected dataset item" />
+          <canvas id="bbox-overlay"></canvas>
+        </div>
+        <div id="img-caption">Select an image from the sidebar (← / → keys navigate)</div>
+      </section>
+    </main>
+
+    <!-- Right Inspector Left-Edge Resizer & Collapse Button -->
+    <div id="right-resizer" class="edge-resizer" title="Drag to resize right panel (15%–30%)">
+      <button id="toggle-right-btn" class="edge-toggle-btn" title="Hide/Show Right Panel">▶</button>
+    </div>
+
+    <!-- Right Inspector Sidebar (15% - 30% width, collapsible) -->
+    <aside id="inspector" class="panel-right">
+      <!-- Pinned Top Summary Area (Stays Visible While Scrolling Detections) -->
+      <div id="inspector-pinned" class="inspector-pinned">
+        <!-- Always-Visible Banner When Small BBoxes Are Filtered Out -->
+        <div id="hidden-boxes-banner" class="hidden-boxes-banner hidden">
+          <span id="hidden-boxes-text">0 box(es) smaller than 30px hidden</span>
+          <button id="show-all-boxes-btn" type="button" class="link-action-btn">Show all</button>
+        </div>
+
+        <!-- Conditional Characters Tag Card (Visible only if image has characters) -->
+        <div id="image-characters-card" class="card identity-summary-card hidden">
+          <h3>Characters in Image</h3>
+          <div id="image-characters-list" class="cluster-chips no-margin"></div>
+        </div>
+
+        <!-- Conditional Persons Tag Card (Visible only if image has persons/faces) -->
+        <div id="image-persons-card" class="card identity-summary-card hidden">
+          <h3>Persons / Faces in Image</h3>
+          <div id="image-persons-list" class="cluster-chips no-margin"></div>
+        </div>
+      </div>
+
+      <!-- Independently Scrollable Detection Cards List -->
+      <div id="detections-container" class="modern-scroll"></div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="/static/js/curation.js"></script>
+</body>
+</html>
