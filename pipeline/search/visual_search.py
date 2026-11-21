@@ -11,11 +11,21 @@ except ImportError:
     PILImage = None
 
 from .db_helpers import extract_color_terms, build_color_match_sql
+from .weight_registry import WeightRegistry, DEFAULT_SCORING_CONFIG
 
 logger = logging.getLogger(__name__)
 
 MIN_NATURE_CONFIDENCE = 0.40
 MIN_IMAGE_PX = 45
+
+
+def _resolve_weights_cfg(weights_cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if isinstance(weights_cfg, dict) and "feature_weights" in weights_cfg:
+        return weights_cfg
+    try:
+        return WeightRegistry().get_config()
+    except Exception:
+        return DEFAULT_SCORING_CONFIG
 
 
 def _parse_metadata(meta_raw: Any) -> Dict[str, Any]:
@@ -103,10 +113,9 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
                          candidates: Dict[int, Dict[str, Any]],
                          image_record: Dict[str, Any],
                          raw_sim_floor: float,
-                         candidate_limit: int) -> bool:
-    """Matches whole-image SigLIP 2 embeddings (1024-D / 768-D) combined with dominant color metadata.
-    Returns True if global search ran, False if skipped/ignored.
-    """
+                         candidate_limit: int,
+                         univ_weights: Dict[str, float]) -> bool:
+    """Matches whole-image SigLIP 2 embeddings combined with dominant color metadata using trained weights."""
     global_vec = image_record.get("global_vector") or []
     if not global_vec:
         return False
@@ -120,6 +129,13 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
         logger.info(msg)
         print(msg)
         return False
+
+    # Normalize learned global_vector_weight vs colors_weight into [0, 1]
+    raw_g_w = float(univ_weights.get("global_vector_weight", 0.35))
+    raw_c_w = float(univ_weights.get("colors_weight", 0.10))
+    gc_denom = (raw_g_w + raw_c_w) or 1.0
+    w_glob = raw_g_w / gc_denom
+    w_col = raw_c_w / gc_denom
 
     vec_dim = len(global_vec)
     query_colors = extract_color_terms(image_record.get("metadata"))
@@ -141,10 +157,13 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
         WHERE i.global_vector IS NOT NULL
           AND i.global_vector != '[]'
           AND json_array_length(json(i.global_vector)) = {vec_dim}
-        ORDER BY (0.85 * global_sim + 0.15 * color_sim) DESC
+        ORDER BY (? * global_sim + ? * color_sim) DESC
         LIMIT ?;
     """
-    rows = con.execute(sql, [global_vec] + color_params + [candidate_limit]).fetchall()
+    rows = con.execute(
+        sql,
+        [global_vec] + color_params + [w_glob, w_col, candidate_limit]
+    ).fetchall()
 
     for img_id, d_path, f_name, meta_raw, g_sim, c_sim in rows:
         full_path = os.path.join(d_path, f_name)
@@ -163,7 +182,7 @@ def _search_global_scene(con: duckdb.DuckDBPyConnection,
         # Calibrate SigLIP 2 global image cosine (0.45..1.00 -> 0.0..1.0)
         norm_g = max(0.0, min(1.0, (raw_g - 0.45) / 0.55))
         c_sim = max(0.0, float(c_sim))
-        combined = (0.85 * norm_g + 0.15 * c_sim) if query_colors else norm_g
+        combined = (w_glob * norm_g + w_col * c_sim) if query_colors else norm_g
 
         if combined >= 0.10:
             entry = _ensure_candidate(candidates, img_id, d_path, f_name, meta_raw)
@@ -177,11 +196,18 @@ def _search_character(con: duckdb.DuckDBPyConnection,
                       candidates: Dict[int, Dict[str, Any]],
                       s2_data: Dict[str, Any],
                       raw_sim_floor: float,
-                      candidate_limit: int) -> None:
-    """Route A: Coarse Danbooru tag filter + CAFormer cosine similarity + character name bonus."""
+                      candidate_limit: int,
+                      char_weights: Dict[str, float],
+                      strong_char_thresh: float) -> None:
+    """Route A: Coarse Danbooru tag filter + CAFormer cosine similarity + learned character name bonus."""
     query_vec = s2_data.get("caformer_vector")
     if not query_vec:
         return
+
+    caf_w = max(1e-6, float(char_weights.get("caformer_vector_weight", 0.42)))
+    name_w = float(char_weights.get("named_character_bonus", 0.32))
+    # Scale named character bonus proportionally to CAFormer weight (~0.087 with trained weights)
+    name_bonus_val = round(min(0.20, 0.22 * (name_w / caf_w)), 4)
 
     vec_dim = len(query_vec)
     char_sim_floor = min(raw_sim_floor, 0.45)
@@ -208,9 +234,9 @@ def _search_character(con: duckdb.DuckDBPyConnection,
                     JOIN sqlite_db.tags nt ON nm.tag_id = nt.tag_id
                     WHERE nm.detection_id = c.detection_id
                       AND LOWER(nt.tag_name) IN ({name_ph})
-                ) THEN 0.10 ELSE 0.0 END
+                ) THEN ? ELSE 0.0 END
             """
-            name_params = known_names
+            name_params = known_names + [name_bonus_val]
 
         sql = f"""
             WITH tag_candidates AS (
@@ -307,11 +333,11 @@ def _search_character(con: duckdb.DuckDBPyConnection,
             continue
 
         raw_sim = float(sim)
-        is_strong_char = raw_sim >= 0.60
+        is_strong_char = raw_sim >= strong_char_thresh
 
         if is_strong_char:
-            # High-confidence character match (>= 60%): scale 0.60..1.00 -> 0.78..1.00
-            scaled = 0.78 + 0.55 * (raw_sim - 0.60)
+            denom = max(0.05, 1.0 - strong_char_thresh)
+            scaled = 0.78 + 0.22 * ((raw_sim - strong_char_thresh) / denom)
             score = min(1.0, scaled + float(bonus))
         else:
             score = min(1.0, max(0.0, raw_sim + float(bonus)))
@@ -337,7 +363,9 @@ def _search_character(con: duckdb.DuckDBPyConnection,
 def _search_person(con: duckdb.DuckDBPyConnection,
                    candidates: Dict[int, Dict[str, Any]],
                    s2_data: Dict[str, Any],
-                   candidate_limit: int) -> None:
+                   candidate_limit: int,
+                   person_weights: Dict[str, float],
+                   strong_person_thresh: float) -> None:
     """Route B: Matches verified biometric identities from PersonPipeline.search_crop()."""
     identity_scores: Dict[str, float] = {}
     for fm in s2_data.get("face_matches", []):
@@ -347,6 +375,10 @@ def _search_person(con: duckdb.DuckDBPyConnection,
 
     if not identity_scores:
         return
+
+    arc_w = max(1e-6, float(person_weights.get("arcface_vector_weight", 0.45)))
+    named_w = float(person_weights.get("named_identity_bonus", 0.35))
+    named_bonus_val = min(0.12, 0.12 * (named_w / arc_w))
 
     names = list(identity_scores.keys())
     placeholders = ", ".join(["?"] * len(names))
@@ -390,13 +422,15 @@ def _search_person(con: duckdb.DuckDBPyConnection,
             continue
 
         best_arcface = max(identity_scores.get(n, 0.0) for n in matched_names)
-        is_strong_face = best_arcface >= 0.60
+        is_strong_face = best_arcface >= strong_person_thresh
+        has_named = any(not n.startswith("unknown_face") for n in matched_names)
+        bonus = named_bonus_val if has_named else 0.0
 
         if is_strong_face:
-            # High-confidence biometric match (>= 60%): scale 0.60..1.00 -> 0.82..1.00
-            calibrated = min(1.0, 0.82 + 0.45 * (best_arcface - 0.60))
+            denom = max(0.05, 1.0 - strong_person_thresh)
+            calibrated = min(1.0, 0.82 + 0.18 * ((best_arcface - strong_person_thresh) / denom) + bonus)
         else:
-            calibrated = min(1.0, 0.50 + 0.50 * best_arcface)
+            calibrated = min(1.0, 0.50 + 0.50 * best_arcface + bonus)
 
         entry = _ensure_candidate(candidates, img_id, d_path, f_name, meta_raw)
         entry["local_scores"].append(calibrated)
@@ -422,8 +456,10 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
                       obj: Dict[str, Any],
                       s2_data: Dict[str, Any],
                       raw_sim_floor: float,
-                      candidate_limit: int) -> None:
-    """Route C: SigLIP 2 local crop vector similarity (1024-D / 768-D) + Qwen3-VL tag overlap."""
+                      candidate_limit: int,
+                      univ_weights: Dict[str, float],
+                      min_nature_conf: float) -> None:
+    """Route C: SigLIP 2 local crop vector similarity + Qwen3-VL tag overlap using trained weights."""
     local_vec = obj.get("local_vector") or obj.get("owl_vector") or []
     if not local_vec:
         return
@@ -436,6 +472,15 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
         logger.info(msg)
         print(msg)
         return
+
+    # Normalize learned local_crop_vector_weight vs tags_weight into [0, 1]
+    raw_crop_w = float(univ_weights.get("local_crop_vector_weight", 0.22))
+    raw_tag_w = float(univ_weights.get("tags_weight", 0.20))
+    raw_cat_w = float(univ_weights.get("category_weight", 0.10))
+    ct_denom = (raw_crop_w + raw_tag_w) or 1.0
+    w_crop = raw_crop_w / ct_denom
+    w_tag = raw_tag_w / ct_denom
+    cat_bonus_val = round(min(0.10, 0.25 * (raw_cat_w / ct_denom)), 4)
 
     vec_dim = len(local_vec)
     crop_sim_floor = max(raw_sim_floor, 0.65)
@@ -462,7 +507,7 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
         tag_denom = 1.0
 
     nature_conf_sql = (
-        f"AND (LOWER(d.category) != 'nature' OR d.confidence >= {MIN_NATURE_CONFIDENCE})"
+        f"AND (LOWER(d.category) != 'nature' OR d.confidence >= {float(min_nature_conf)})"
     )
 
     sql = f"""
@@ -479,7 +524,7 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
                 CAST(? AS FLOAT[{vec_dim}])
             ) AS crop_sim,
             COALESCE(th.matched_tag_count, 0) AS tag_count,
-            CASE WHEN LOWER(d.category) IN (?, ?) THEN 0.05 ELSE 0.0 END AS cat_bonus
+            CASE WHEN LOWER(d.category) IN (?, ?) THEN ? ELSE 0.0 END AS cat_bonus
         FROM sqlite_db.detections d
         JOIN sqlite_db.images i ON d.image_id = i.image_id
         JOIN sqlite_db.directories dir ON i.dir_id = dir.dir_id
@@ -488,10 +533,13 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
           AND d.local_vector != '[]'
           AND json_array_length(json(d.local_vector)) = {vec_dim} {nature_conf_sql}
           AND (crop_sim >= ? OR COALESCE(th.matched_tag_count, 0) > 0)
-        ORDER BY (0.75 * crop_sim + 0.25 * LEAST(tag_count / {tag_denom}, 1.0) + cat_bonus) DESC
+        ORDER BY (? * crop_sim + ? * LEAST(tag_count / {tag_denom}, 1.0) + cat_bonus) DESC
         LIMIT ?;
     """
-    params = tag_params + [local_vec, raw_cat, norm_category, crop_sim_floor, candidate_limit]
+    params = (
+        tag_params
+        + [local_vec, raw_cat, norm_category, cat_bonus_val, crop_sim_floor, w_crop, w_tag, candidate_limit]
+    )
 
     for img_id, d_path, f_name, meta_raw, det_id, bbox_raw, raw_o, t_cnt, c_bonus in con.execute(sql, params).fetchall():
         full_path = os.path.join(d_path, f_name)
@@ -516,7 +564,12 @@ def _search_universal(con: duckdb.DuckDBPyConnection,
         # Stricter calibration for SigLIP 2 object crops (0.55..1.00 -> 0.0..1.0)
         norm_o = max(0.0, min(1.0, (raw_o - 0.55) / 0.45))
         tag_ratio = min(float(t_cnt) / tag_denom, 1.0) if tags_list else 0.0
-        score = min(1.0, (0.75 * norm_o + 0.25 * tag_ratio + float(c_bonus)) if tags_list else (norm_o + float(c_bonus)))
+        score = min(
+            1.0,
+            (w_crop * norm_o + w_tag * tag_ratio + float(c_bonus))
+            if tags_list
+            else (norm_o + float(c_bonus))
+        )
 
         entry = _ensure_candidate(candidates, img_id, d_path, f_name, meta_raw)
         entry["local_scores"].append(score)
@@ -536,13 +589,27 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
                             image_record: Dict[str, Any],
                             extracted_objects: List[Dict[str, Any]],
                             raw_sim_floor: float,
-                            candidate_limit: int) -> Dict[int, Dict[str, Any]]:
-    """Runs Global Scene + all local object routes and aggregates scores per image_id."""
+                            candidate_limit: int,
+                            weights_cfg: Optional[Dict[str, Any]] = None) -> Dict[int, Dict[str, Any]]:
+    """Runs Global Scene + all local object routes and aggregates scores per image_id using trained weights."""
+    cfg = _resolve_weights_cfg(weights_cfg)
+    pw = cfg["pipeline_weights"]
+    th = cfg["thresholds"]
+
+    univ_weights = pw["universal"]
+    char_weights = pw["character"]
+    person_weights = pw["person"]
+    cm_weights = pw["cross_modal"]
+
+    min_nature_conf = float(th.get("min_nature_confidence", MIN_NATURE_CONFIDENCE))
+    strong_person_thresh = float(th.get("strong_person_arcface", 0.60))
+    strong_char_thresh = float(th.get("strong_character_caformer", 0.60))
+
     candidates: Dict[int, Dict[str, Any]] = {}
 
     # Returns False when global_image is missing or < 45 px so local matches aren't diluted by a 0.0 global score
     has_global_query = _search_global_scene(
-        con, candidates, image_record, raw_sim_floor, candidate_limit
+        con, candidates, image_record, raw_sim_floor, candidate_limit, univ_weights
     )
 
     valid_objects: List[Dict[str, Any]] = []
@@ -563,17 +630,26 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
             continue
 
         # Skip low-confidence 'nature' crops that often capture generic sky/foliage/terrain
-        if raw_cat == "nature" and float(obj.get("confidence", 0.0)) < MIN_NATURE_CONFIDENCE:
+        if raw_cat == "nature" and float(obj.get("confidence", 0.0)) < min_nature_conf:
             continue
 
         valid_objects.append(obj)
 
         if raw_cat == "character":
-            _search_character(con, candidates, s2_data, raw_sim_floor, candidate_limit)
+            _search_character(
+                con, candidates, s2_data, raw_sim_floor, candidate_limit,
+                char_weights, strong_char_thresh
+            )
         elif raw_cat == "person":
-            _search_person(con, candidates, s2_data, candidate_limit)
+            _search_person(
+                con, candidates, s2_data, candidate_limit,
+                person_weights, strong_person_thresh
+            )
         else:
-            _search_universal(con, candidates, obj, s2_data, raw_sim_floor, candidate_limit)
+            _search_universal(
+                con, candidates, obj, s2_data, raw_sim_floor, candidate_limit,
+                univ_weights, min_nature_conf
+            )
 
     if not has_global_query and not valid_objects:
         msg = (
@@ -589,10 +665,17 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
         for obj in valid_objects
     )
 
-    # Aggregate final visual_score per image:
-    #   - High-confidence face/character (>= 80%): 75% local identity + 25% global scene
-    #   - Standard objects/scenes: 70% global scene + 30% local crop
-    #   - If global_image was < 45 px (has_global_query=False): 100% local crop score
+    # Normalized global vs local crop ratio learned by RankNet
+    g_w = float(univ_weights.get("global_vector_weight", 0.35))
+    l_w = float(univ_weights.get("local_crop_vector_weight", 0.22))
+    gl_denom = (g_w + l_w) or 1.0
+    w_global_agg = g_w / gl_denom
+    w_local_agg = l_w / gl_denom
+
+    # Scale per-crop multi_crop_support bonus relative to its 0.08 prior
+    mc_w = float(cm_weights.get("multi_crop_bonus", 0.08))
+    per_extra_crop_bonus = 0.02 * (mc_w / 0.08)
+
     for entry in candidates.values():
         local_scores = entry.pop("local_scores")
         high_conf_identity = entry.pop("high_conf_identity", False)
@@ -600,21 +683,24 @@ def score_visual_candidates(con: duckdb.DuckDBPyConnection,
 
         if local_scores:
             best_local = max(local_scores)
-            multi_obj_bonus = min(0.06, 0.02 * (len(local_scores) - 1))
+            multi_obj_bonus = min(0.10, per_extra_crop_bonus * (len(local_scores) - 1))
 
             if high_conf_identity:
                 base = (0.75 * best_local) + (0.25 * global_score) if has_global_query else best_local
             elif has_global_query and has_identity_query:
                 # Query asked for a person/character, but this candidate had NO face/character match:
-                # dampen generic clothes/background crop influence
-                base = (0.85 * global_score) + (0.15 * best_local)
+                # dampen generic crop influence
+                base = (0.90 * global_score) + (0.10 * best_local)
             elif has_global_query:
-                base = (0.70 * global_score) + (0.30 * best_local)
+                base = (w_global_agg * global_score) + (w_local_agg * best_local)
             else:
                 base = best_local
 
-            entry["visual_score"] = round(min(1.0, base + multi_obj_bonus), 4)
+            raw_vis = base + multi_obj_bonus
+            entry["rank_score"] = round(raw_vis, 6)
+            entry["visual_score"] = round(min(1.0, raw_vis), 4)
         else:
+            entry["rank_score"] = round(global_score, 6)
             entry["visual_score"] = round(global_score, 4)
 
         # Deduplicate matched_detections by (route, detection_id) keeping highest similarity

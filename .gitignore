@@ -6,7 +6,13 @@ OCR_MODELS/**
 images/***
 HF_CACHE/***
 ***__pycache__***
-test***
 backgrounds/
 ***/search_debug.json
-training_data/
+training_data/*/
+training_data/*.json
+training_data.zip
+test*.ipynb
+test*.py
+training/*/*.json
+***.zip
+***backup***

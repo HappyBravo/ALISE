@@ -32,6 +32,7 @@ FACE_DB_KEY = config.get("FACE_DB_KEY")
 CATEGORY_MAPPING_PATH = config.get("CATEGORY_MAPPING_PATH") or "category_mappings.json"
 HF_CACHE_DIR = config.get("HF_CUSTOM_CACHE") or "models_cache"
 FACE_CROP_DIR = config.get("FACE_CROP_DIR") or os.path.join(CROP_DIR, "faces")
+SCORING_WEIGHTS_PATH = config.get("SCORING_WEIGHTS_PATH") or os.path.join("configs", "scoring_weights.json")
 
 # Debug Monitoring Controls (set DEBUG_SEARCH=false in .env to quiet logs)
 DEBUG_SEARCH = (config.get("DEBUG_SEARCH", "true") or "true").lower() == "true"
@@ -68,6 +69,7 @@ async def lifespan(app: FastAPI):
         hf_cache_dir=HF_CACHE_DIR,
         face_crop_dir=FACE_CROP_DIR,
         auto_fallback_to_base=False,
+        weights_file=SCORING_WEIGHTS_PATH,
     )
     yield
     for entry in active_searches.values():
@@ -107,20 +109,23 @@ def print_search_results(
 
     qa = results.get("query_analysis", {}) or {}
     mode = str(results.get("search_mode", "unknown")).upper()
+    weights_ver = qa.get("weights_version", "default")
 
     print("\n" + "=" * 84)
     print(
-        f"MODE: {mode} | DIM: {qa.get('embedding_dim')} | "
+        f"MODE: {mode} | WEIGHTS: v{weights_ver} | DIM: {qa.get('embedding_dim')} | "
         f"QUERY DETECTIONS: {len(qa.get('detected_objects', []))} | "
         f"MATCHES: {results.get('total_matches', 0)}"
     )
     if search_params:
+        img_w_str = f"{search_params['image_weight']:.2f}" if search_params["image_weight"] is not None else "auto"
+        txt_w_str = f"{search_params['text_weight']:.2f}" if search_params["text_weight"] is not None else "auto"
         print(
             f"PARAMS: min_score={search_params['min_score']:.2f} | "
             f"top_k={search_params['top_k']} | "
             f"require_text_match={search_params['require_text_match']} | "
-            f"img_w={search_params['image_weight']:.2f} | "
-            f"txt_w={search_params['text_weight']:.2f} | "
+            f"img_w={img_w_str} | "
+            f"txt_w={txt_w_str} | "
             f"det_conf={search_params['detection_confidence']:.2f}"
         )
     if qa.get("text_expansion"):
@@ -403,7 +408,6 @@ def _rename_face_identities_in_vault(
                         """,
                         (new_name, identity_id),
                     )
-                    # Keep detection_tag_mapping synced for this image's detections
                     conn.execute(
                         "INSERT OR IGNORE INTO tags (tag_name, tag_type) VALUES (?, 'person_identity')",
                         (new_name,),
@@ -544,6 +548,13 @@ async def get_random_bg():
         return JSONResponse({"url": ""})
 
 
+@app.get("/api/weights")
+async def get_active_weights(request: Request):
+    """Returns currently active scoring weights (hot-reloading if scoring_weights.json changed)."""
+    orchestrator: ALICE_Orchestrator = request.app.state.orchestrator
+    return JSONResponse(orchestrator.weight_registry.get_config())
+
+
 @app.get("/api/media/{image_id}")
 async def serve_image(image_id: int):
     file_path = await asyncio.to_thread(get_image_file_path, image_id)
@@ -561,22 +572,23 @@ async def search_endpoint(
     top_k: int = Form(12),
     detection_confidence: float = Form(0.15),
     require_text_match: bool = Form(False),
-    image_weight: float = Form(0.60),
-    text_weight: float = Form(0.40),
+    image_weight: Optional[float] = Form(None),
+    text_weight: Optional[float] = Form(None),
     image: UploadFile | None = File(None),
 ):
     clean_query = query.strip()
     if not clean_query and image is None:
         raise HTTPException(status_code=400, detail="Provide a text query or an image.")
 
-    # Clamp numeric hyperparameters to safe bounds
+    # Clamp numeric hyperparameters to safe bounds; keep image/text weights as None
+    # when not explicitly provided so SearchEngine uses learned RankNet ratios.
     search_params = {
         "min_score": max(0.0, min(1.0, min_score)),
         "top_k": max(1, min(100, top_k)),
         "detection_confidence": max(0.01, min(1.0, detection_confidence)),
         "require_text_match": bool(require_text_match),
-        "image_weight": max(0.0, min(1.0, image_weight)),
-        "text_weight": max(0.0, min(1.0, text_weight)),
+        "image_weight": max(0.0, min(1.0, image_weight)) if image_weight is not None else None,
+        "text_weight": max(0.0, min(1.0, text_weight)) if text_weight is not None else None,
     }
 
     temp_image_path = None
@@ -642,6 +654,7 @@ async def search_endpoint(
 
             return {
                 "search_mode": str(raw_output.get("search_mode") or ""),
+                "weights_version": str((raw_output.get("query_analysis") or {}).get("weights_version", "default")),
                 "total_matches": int(raw_output.get("total_matches", len(formatted_results))),
                 "results": formatted_results,
             }
@@ -709,5 +722,5 @@ if __name__ == "__main__":
         host="127.0.0.1",
         port=8000,
         reload=True,
-        reload_excludes=["temp_uploads/*", "databases/*", "*.db*", "search_debug.json"],
+        reload_excludes=["temp_uploads/*", "databases/*", "configs/*", "*.db*", "search_debug.json"],
     )

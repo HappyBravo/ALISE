@@ -4,17 +4,21 @@ from typing import Dict, Any, List, Optional
 from .db_helpers import connect_duckdb_readonly
 from .visual_search import score_visual_candidates
 from .text_search import score_text_candidates
+from .weight_registry import WeightRegistry
 
 
 class SearchEngine:
     """
     Zero-write DuckDB search engine for ALICE.
     Consumes extracted in-memory features from ALICE_Orchestrator and ranks matching
-    images across Image-Only, Text-Only, and Hybrid queries.
+    images across Image-Only, Text-Only, and Hybrid queries using trained weights.
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self,
+                 db_path: str,
+                 weight_registry: Optional[WeightRegistry] = None):
         self.db_path = db_path
+        self.weight_registry = weight_registry or WeightRegistry()
 
     def search(self,
                extracted: Dict[str, Any],
@@ -23,12 +27,27 @@ class SearchEngine:
                min_score: float = 0.45,
                top_k: int = 12,
                require_text_match: bool = False,
-               image_weight: float = 0.60,
-               text_weight: float = 0.40,
+               image_weight: Optional[float] = None,
+               text_weight: Optional[float] = None,
                raw_visual_sim_floor: float = 0.50,
                raw_text_sim_floor: float = 0.06) -> Dict[str, Any]:
         if not self.db_path or not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Main SQLite database not found: {self.db_path}")
+
+        cfg = self.weight_registry.get_config()
+        fw = cfg["feature_weights"]
+
+        # Default hybrid balance to learned global_vec_sim vs text_vec_sim ratio
+        # unless the caller/UI explicitly provides image_weight & text_weight.
+        if image_weight is None or text_weight is None:
+            w_vis = float(fw.get("global_vec_sim", 0.60))
+            w_txt = float(fw.get("text_vec_sim", 0.40))
+            denom = (w_vis + w_txt) or 1.0
+            resolved_img_w = w_vis / denom
+            resolved_txt_w = w_txt / denom
+        else:
+            resolved_img_w = image_weight
+            resolved_txt_w = text_weight
 
         has_image = bool(query_image_path and query_image_path.strip())
         has_text = bool(text_query and text_query.strip())
@@ -47,7 +66,8 @@ class SearchEngine:
                     image_record=extracted["images"][0] if extracted["images"] else {},
                     extracted_objects=extracted["detections"],
                     raw_sim_floor=raw_visual_sim_floor,
-                    candidate_limit=candidate_pool_limit
+                    candidate_limit=candidate_pool_limit,
+                    weights_cfg=cfg,
                 )
 
             if has_text:
@@ -56,7 +76,8 @@ class SearchEngine:
                     text_expansion=extracted["text_expansion"],
                     text_vectors=extracted["text_vectors"],
                     raw_sim_floor=raw_text_sim_floor,
-                    candidate_limit=candidate_pool_limit
+                    candidate_limit=candidate_pool_limit,
+                    weights_cfg=cfg,
                 )
 
             if search_mode == "image":
@@ -65,7 +86,10 @@ class SearchEngine:
                     for entry in visual_candidates.values()
                     if entry["visual_score"] >= min_score or entry.get("bypass_threshold", False)
                 ]
-                ranked_matches.sort(key=lambda x: x["final_score"], reverse=True)
+                ranked_matches.sort(
+                    key=lambda x: x.get("rank_score", x["final_score"]),
+                    reverse=True,
+                )
 
             elif search_mode == "text":
                 ranked_matches = [
@@ -73,32 +97,40 @@ class SearchEngine:
                     for entry in text_candidates.values()
                     if entry["text_score"] >= min_score
                 ]
-                ranked_matches.sort(key=lambda x: x["final_score"], reverse=True)
+                ranked_matches.sort(
+                    key=lambda x: x.get("rank_score", x["final_score"]),
+                    reverse=True,
+                )
 
             else:
                 ranked_matches = self._fuse_hybrid_candidates(
                     visual_candidates=visual_candidates,
                     text_candidates=text_candidates,
-                    image_weight=image_weight,
-                    text_weight=text_weight,
+                    image_weight=resolved_img_w,
+                    text_weight=resolved_txt_w,
                     require_text_match=require_text_match,
-                    min_score=min_score
+                    min_score=min_score,
+                    weights_cfg=cfg,
                 )
 
             final_matches = ranked_matches[:top_k]
             for m in final_matches:
                 m.pop("bypass_threshold", None)
+                m.pop("rank_score", None)
 
         finally:
             con.close()
+
+        query_analysis = self._summarize_query_analysis(extracted)
+        query_analysis["weights_version"] = cfg.get("version", "default")
 
         return {
             "search_mode": search_mode,
             "query_image": query_image_path,
             "text_query": text_query,
-            "query_analysis": self._summarize_query_analysis(extracted),
+            "query_analysis": query_analysis,
             "total_matches": len(final_matches),
-            "matches": final_matches
+            "matches": final_matches,
         }
 
     @staticmethod
@@ -107,11 +139,27 @@ class SearchEngine:
                                 image_weight: float,
                                 text_weight: float,
                                 require_text_match: bool,
-                                min_score: float) -> List[Dict[str, Any]]:
-        """Fuses visual and text pools with a dual-modality synergy boost."""
+                                min_score: float,
+                                weights_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Fuses visual and text pools using learned cross-modal weights
+        (dual_modality_hit + identity_plus_context) normalized to the active scale.
+        """
+        fw = weights_cfg["feature_weights"]
+        cm = weights_cfg["pipeline_weights"]["cross_modal"]
+
         total_w = (image_weight + text_weight) or 1.0
         w_img = image_weight / total_w
         w_txt = text_weight / total_w
+
+        # Scale learned interaction weights relative to the combined visual+text anchor
+        # so they contribute proportionally inside [0.0, 1.0] without clipping.
+        anchor_scale = max(
+            1e-6,
+            float(fw.get("global_vec_sim", 1.0)) + float(fw.get("text_vec_sim", 1.0)),
+        )
+        w_dual = float(cm.get("dual_modality_bonus", fw.get("dual_modality_hit", 0.16))) / anchor_scale
+        w_id_ctx = float(fw.get("identity_plus_context", 0.25)) / anchor_scale
 
         if require_text_match:
             all_ids = set(visual_candidates.keys()) & set(text_candidates.keys())
@@ -125,10 +173,21 @@ class SearchEngine:
 
             v_score = v_entry["visual_score"] if v_entry else 0.0
             t_score = t_entry["text_score"] if t_entry else 0.0
+            is_dual = bool(v_entry and t_entry)
 
-            # synergy = 0.15 if (v_entry and t_entry) else 0.0
-            synergy = (0.18 * t_score) if (v_entry and t_entry and t_score >= 0.45) else 0.0
-            final_score = min(1.0, (w_img * v_score) + (w_txt * t_score) + synergy)
+            # Learned dual-modality bonus when both visual and text signals agree
+            dual_boost = (w_dual * min(v_score, t_score) * 2.0) if (is_dual and t_score >= 0.35) else 0.0
+
+            # Learned identity_plus_context interaction: strong person/character hit + text context
+            id_strength = 0.0
+            if v_entry:
+                for det in v_entry.get("matched_detections", []):
+                    if str(det.get("route", "")).lower() in ("person", "character"):
+                        id_strength = max(id_strength, float(det.get("similarity", 0.0)))
+            id_ctx_boost = w_id_ctx * id_strength * t_score if (id_strength > 0.0 and t_score > 0.0) else 0.0
+
+            raw_fused = (w_img * v_score) + (w_txt * t_score) + dual_boost + id_ctx_boost
+            final_score = min(1.0, raw_fused)
 
             if final_score < min_score and not (v_entry and v_entry.get("bypass_threshold")):
                 continue
@@ -144,15 +203,16 @@ class SearchEngine:
                 "image_path": base["image_path"],
                 "metadata": base["metadata"],
                 "final_score": round(final_score, 4),
+                "rank_score": raw_fused,
                 "visual_score": round(v_score, 4),
                 "text_score": round(t_score, 4),
-                "dual_modality_hit": bool(v_entry and t_entry),
+                "dual_modality_hit": is_dual,
                 "match_reasons": reasons,
                 "matched_detections": v_entry.get("matched_detections", []) if v_entry else [],
-                "text_details": t_entry.get("text_details") if t_entry else None
+                "text_details": t_entry.get("text_details") if t_entry else None,
             })
 
-        fused.sort(key=lambda x: (x["dual_modality_hit"], x["final_score"]), reverse=True)
+        fused.sort(key=lambda x: (x["dual_modality_hit"], x["rank_score"]), reverse=True)
         return fused
 
     @staticmethod
@@ -168,7 +228,7 @@ class SearchEngine:
                 "identities": s2.get("identities", []),
                 "character_names": s2.get("character_names", []),
                 "tags": s2.get("tags", []),
-                "description": s2.get("description", "")
+                "description": s2.get("description", ""),
             })
 
         images = extracted.get("images", [])
@@ -183,5 +243,5 @@ class SearchEngine:
             "embedding_dim": embed_dim,
             "image_metadata": images[0]["metadata"] if images else None,
             "detected_objects": detected_objects,
-            "text_expansion": extracted.get("text_expansion") or None
+            "text_expansion": extracted.get("text_expansion") or None,
         }

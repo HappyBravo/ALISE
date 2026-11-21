@@ -1,6 +1,7 @@
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
+from pathlib import Path
 
 import gc
 import json
@@ -17,19 +18,25 @@ from pipeline.stage_2.person.stage2_person import PersonPipeline
 from pipeline.stage_2.character.stage2_character import CharacterPipeline
 from pipeline.stage_2.universal.stage2_universal import UniversalPipeline
 from pipeline.search import SearchEngine
+from pipeline.search.weight_registry import WeightRegistry
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+project_root = Path(__file__).resolve().parent
+
+
 class SearchCancelledError(Exception):
     """Raised when a search is cancelled mid-pipeline."""
     pass
+
 
 def _check_cancelled(cancel_event: threading.Event | None, stage: str = "") -> None:
     if cancel_event is not None and cancel_event.is_set():
         where = f" during {stage}" if stage else ""
         logger.info(f"[CANCEL] Cancellation signal detected{where}. Stopping pipeline...")
         raise SearchCancelledError(f"Search cancelled by user{where}.")
+
 
 class ALICE_Orchestrator:
     """
@@ -51,7 +58,8 @@ class ALICE_Orchestrator:
                  auto_fallback_to_base: bool = False,
                  device: Optional[str] = 'cuda',
                  visualize: Optional[bool] = False,
-                 mode: Optional[str] = 'search'  # 'store' / 'ingest' / 'search'
+                 mode: Optional[str] = 'search',  # 'store' / 'ingest' / 'search'
+                 weights_file: Optional[str] = ''
                  ):
         self.mode = (mode or 'search').strip().lower()
         self.is_store_mode = self.mode in ('store', 'ingest')
@@ -67,6 +75,13 @@ class ALICE_Orchestrator:
         self.auto_fallback_to_base = auto_fallback_to_base
         self.visualize = bool(visualize)
 
+        resolved_weights = (
+            weights_file.strip()
+            if isinstance(weights_file, str) and weights_file.strip()
+            else str(project_root / "configs" / "scoring_weights.json")
+        )
+        self.weight_registry = WeightRegistry(weights_path=resolved_weights)
+
         if device in ('cuda', 'gpu') and torch.cuda.is_available():
             self.device = 'cuda'
         else:
@@ -74,12 +89,16 @@ class ALICE_Orchestrator:
                 logger.info("GPU not available. Switching to CPU.")
             self.device = 'cpu'
 
-        self.search_engine = SearchEngine(db_path=self.db_path)
+        self.search_engine = SearchEngine(
+            db_path=self.db_path,
+            weight_registry=self.weight_registry
+        )
 
+        weights_ver = self.weight_registry.get_config().get("version", "default")
         mode_msg = "STORE (writes enabled)" if self.is_store_mode else "SEARCH (zero-write)"
         logger.info(
             f"ALICE Orchestrator initialized [{mode_msg}] on {self.device} "
-            f"(embedder='{self.embedder_model_id}')"
+            f"(embedder='{self.embedder_model_id}', weights_v='{weights_ver}')"
         )
 
     # =========================================================================
@@ -91,7 +110,7 @@ class ALICE_Orchestrator:
                           file_hash_map: Optional[Dict[str, str]] = None,
                           text_query: Optional[str] = None,
                           confidence_threshold: float = 0.22,
-                          foreground_threshold = 0.14,
+                          foreground_threshold: float = 0.14,
                           visualize: bool = False,
                           bbox_merge_threshold: float = 0.25,
                           crop_dir: Optional[str] = '',
@@ -104,11 +123,15 @@ class ALICE_Orchestrator:
         active_db_path = self.db_path if store_in_db else None
         visualize = visualize or (self.visualize if store_in_db else False)
         logger.info(f"=== Starting ALICE Pipeline [{'INGEST' if store_in_db else 'SEARCH'}] ===")
-        
+
         _check_cancelled(cancel_event, "_execute_pipeline:start")
-        
+
         if not image_paths and text_query:
-            return self._run_text_only_extraction(text_query, verbose=verbose)
+            return self._run_text_only_extraction(
+                text_query,
+                verbose=verbose,
+                cancel_event=cancel_event
+            )
 
         staged_images: List[Dict[str, Any]] = []
         image_records: List[Dict[str, Any]] = []
@@ -146,6 +169,8 @@ class ALICE_Orchestrator:
                         "metadata": metadata,
                         "detections": objects_found
                     })
+                except SearchCancelledError:
+                    raise
                 except Exception as e:
                     logger.error(f"[Stage 1A] Failed on {img_path}: {e}")
         finally:
@@ -209,6 +234,8 @@ class ALICE_Orchestrator:
                     })
                     all_detections.extend(dets)
 
+                except SearchCancelledError:
+                    raise
                 except Exception as e:
                     logger.error(f"[Stage 1B] Embedding/Save failed on {img_path}: {e}")
                     for det in dets:
@@ -243,7 +270,6 @@ class ALICE_Orchestrator:
             )
             _check_cancelled(cancel_event, "Stage2: Person ending")
 
-
         # PHASE 2B: Character Pipeline (CAFormer dbv4-full)
         if char_objs:
             _check_cancelled(cancel_event, "Stage2: Character starting")
@@ -267,7 +293,6 @@ class ALICE_Orchestrator:
                 failed_image_ids=failed_image_ids
             )
             _check_cancelled(cancel_event, "Stage2: Universal ending")
-
 
         # Mark all completely processed images as is_processed = 1
         if store_in_db and active_db_path:
@@ -293,11 +318,13 @@ class ALICE_Orchestrator:
             "text_vectors": text_vectors
         }
 
-    def _run_text_only_extraction(self, text_query: str, verbose: bool = False,
+    def _run_text_only_extraction(self,
+                                  text_query: str,
+                                  verbose: bool = False,
                                   cancel_event: threading.Event | None = None) -> Dict[str, Any]:
         """Fast path for Text-Only search: Qwen (no vision projector) -> SigLIP 2 text encoder."""
         _check_cancelled(cancel_event, "Text only: QWEN starting")
-        
+
         u_pipeline = UniversalPipeline(
             hf_cache_dir=self.hf_cache_dir,
             db_path=None,
@@ -549,15 +576,16 @@ class ALICE_Orchestrator:
                           top_k: int = 12,
                           detection_confidence: float = 0.15,
                           require_text_match: bool = False,
-                          image_weight: float = 0.60,
-                          text_weight: float = 0.40,
+                          image_weight: Optional[float] = None,
+                          text_weight: Optional[float] = None,
                           verbose: bool = False,
                           cancel_event: threading.Event | None = None,
                           ) -> Dict[str, Any]:
         """
         Unified search across Image-Only, Text-Only, and Hybrid modes.
-          - min_score: Final calibrated [0.0, 1.0] cutoff applied consistently to all modes.
-          - detection_confidence: Stage 1 OWLv2 object detection threshold (image/hybrid only).
+        - min_score: Final calibrated [0.0, 1.0] cutoff applied consistently to all modes.
+        - detection_confidence: Stage 1 OWLv2 object detection threshold (image/hybrid only).
+        - image_weight / text_weight: Leave as None to use trained RankNet ratios automatically.
         """
         has_image = bool(query_image_path and query_image_path.strip())
         has_text = bool(text_query and text_query.strip())
@@ -567,7 +595,7 @@ class ALICE_Orchestrator:
         if has_image and not os.path.exists(query_image_path):
             raise FileNotFoundError(f"Query image not found: {query_image_path}")
 
-        try :
+        try:
             _check_cancelled(cancel_event, "multimodal_search:start")
 
             extracted = self._execute_pipeline(
@@ -579,7 +607,7 @@ class ALICE_Orchestrator:
                 verbose=verbose,
                 cancel_event=cancel_event
             )
-            _check_cancelled(cancel_event, "multimodal_search:pre_search_engine") 
+            _check_cancelled(cancel_event, "multimodal_search:pre_search_engine")
 
             return self.search_engine.search(
                 extracted=extracted,
