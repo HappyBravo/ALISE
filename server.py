@@ -4,19 +4,24 @@ import os
 import random
 import sqlite3
 import threading
+import time
 import uuid
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import dotenv_values
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 import uvicorn
 
 from stage_orchestrator import ALICE_Orchestrator
 from curation_router import router as curation_router
+from pipeline.search.db_helpers import get_db_file_signature
 
 # --- Paths & Config ---
 config = dotenv_values(".env")
@@ -34,20 +39,61 @@ HF_CACHE_DIR = config.get("HF_CUSTOM_CACHE") or "models_cache"
 FACE_CROP_DIR = config.get("FACE_CROP_DIR") or os.path.join(CROP_DIR, "faces")
 SCORING_WEIGHTS_PATH = config.get("SCORING_WEIGHTS_PATH") or os.path.join("configs", "scoring_weights.json")
 
-# Debug Monitoring Controls (set DEBUG_SEARCH=false in .env to quiet logs)
 DEBUG_SEARCH = (config.get("DEBUG_SEARCH", "true") or "true").lower() == "true"
 DEBUG_JSON_PATH = config.get("DEBUG_JSON_PATH", "search_debug.json")
 
 BG_DIR = "frontend/backgrounds"
 TEMP_UPLOAD_DIR = "temp_uploads"
+THUMB_CACHE_DIR = os.path.join(TEMP_UPLOAD_DIR, "_thumbs")
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 os.makedirs(BG_DIR, exist_ok=True)
 os.makedirs(TEMP_UPLOAD_DIR, exist_ok=True)
+os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
 
-# --- Concurrency & Cancellation State ---
+# --- Concurrency, Cancellation & Lightweight Caches ---
 inference_lock = asyncio.Lock()
 active_searches: dict[str, dict] = {}
+
+
+class _BoundedTTLCache:
+    """Thread-safe bounded LRU+TTL cache to keep RAM strictly capped."""
+
+    def __init__(self, max_size: int = 64, ttl_sec: float = 300.0):
+        self.max_size = max_size
+        self.ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._data: OrderedDict[Any, Tuple[float, Any]] = OrderedDict()
+
+    def get(self, key: Any) -> Optional[Any]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            ts, value = entry
+            if (now - ts) > self.ttl_sec:
+                self._data.pop(key, None)
+                return None
+            self._data.move_to_end(key)
+            return value
+
+    def set(self, key: Any, value: Any) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._data[key] = (now, value)
+            self._data.move_to_end(key)
+            while len(self._data) > self.max_size:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+
+text_search_cache = _BoundedTTLCache(max_size=64, ttl_sec=300.0)
+media_path_cache = _BoundedTTLCache(max_size=4096, ttl_sec=600.0)
+bg_files_cache: Tuple[float, List[str]] = (0.0, [])
 
 
 @asynccontextmanager
@@ -61,7 +107,7 @@ async def lifespan(app: FastAPI):
     with open(CATEGORY_MAPPING_PATH, "r", encoding="utf-8") as f:
         category_mapping = json.load(f)
 
-    app.state.orchestrator = ALICE_Orchestrator(
+    orchestrator = ALICE_Orchestrator(
         db_path=DB_PATH,
         face_db_path=FACE_DB_PATH,
         face_encryption_key=FACE_DB_KEY,
@@ -71,13 +117,21 @@ async def lifespan(app: FastAPI):
         auto_fallback_to_base=False,
         weights_file=SCORING_WEIGHTS_PATH,
     )
-    yield
-    for entry in active_searches.values():
-        entry["cancel_event"].set()
-        entry["task"].cancel()
+    app.state.orchestrator = orchestrator
+
+    # Warm up compact float16 VectorIndex in background so the first search is instant
+    warmup_task = asyncio.create_task(asyncio.to_thread(orchestrator.search_engine.warmup))
+    try:
+        yield
+    finally:
+        warmup_task.cancel()
+        for entry in active_searches.values():
+            entry["cancel_event"].set()
+            entry["task"].cancel()
 
 
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 app.include_router(curation_router)
 
@@ -91,7 +145,7 @@ class MetadataUpdate(BaseModel):
 
 
 # ==============================================================================
-# DEBUG MONITORING
+# DEBUG MONITORING (Non-Blocking)
 # ==============================================================================
 
 def print_search_results(
@@ -110,12 +164,14 @@ def print_search_results(
     qa = results.get("query_analysis", {}) or {}
     mode = str(results.get("search_mode", "unknown")).upper()
     weights_ver = qa.get("weights_version", "default")
+    ret_ms = qa.get("retrieval_ms")
+    ret_str = f" | RETRIEVAL: {ret_ms:.1f}ms" if ret_ms is not None else ""
 
     print("\n" + "=" * 84)
     print(
         f"MODE: {mode} | WEIGHTS: v{weights_ver} | DIM: {qa.get('embedding_dim')} | "
         f"QUERY DETECTIONS: {len(qa.get('detected_objects', []))} | "
-        f"MATCHES: {results.get('total_matches', 0)}"
+        f"MATCHES: {results.get('total_matches', 0)}{ret_str}"
     )
     if search_params:
         img_w_str = f"{search_params['image_weight']:.2f}" if search_params["image_weight"] is not None else "auto"
@@ -148,19 +204,31 @@ def print_search_results(
 
 
 # ==============================================================================
-# SQLITE HELPERS (image_pipeline.db & face_vault.db)
+# SQLITE HELPERS (Batched Reads & Safe Writes)
 # ==============================================================================
 
-def _get_db_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+def _get_db_connection(read_only: bool = False) -> sqlite3.Connection:
+    if read_only and os.path.isfile(DB_PATH):
+        from pathlib import Path
+        ro_uri = f"{Path(DB_PATH).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=15.0)
+        conn.execute("PRAGMA query_only = ON;")
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _get_face_db_connection() -> Optional[sqlite3.Connection]:
+def _get_face_db_connection(read_only: bool = False) -> Optional[sqlite3.Connection]:
     if not os.path.isfile(FACE_DB_PATH):
         return None
-    conn = sqlite3.connect(FACE_DB_PATH, timeout=15.0)
+    if read_only:
+        from pathlib import Path
+        ro_uri = f"{Path(FACE_DB_PATH).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=15.0)
+        conn.execute("PRAGMA query_only = ON;")
+    else:
+        conn = sqlite3.connect(FACE_DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -178,7 +246,11 @@ def _normalize_list(value: list[str] | str) -> list[str]:
 
 
 def get_image_file_path(image_id: int) -> str | None:
-    with _get_db_connection() as conn:
+    cached = media_path_cache.get(image_id)
+    if cached is not None:
+        return cached
+
+    with _get_db_connection(read_only=True) as conn:
         row = conn.execute(
             """
             SELECT d.dir_path, i.file_name
@@ -190,128 +262,166 @@ def get_image_file_path(image_id: int) -> str | None:
         ).fetchone()
     if not row:
         return None
-    return os.path.join(row["dir_path"], row["file_name"])
+    path = os.path.join(row["dir_path"], row["file_name"])
+    media_path_cache.set(image_id, path)
+    return path
 
 
-def _fetch_tags_by_type(
-    conn: sqlite3.Connection,
-    image_id: int,
-    verified_only: bool,
-    tag_type_filter: str,
-) -> list[str]:
-    if tag_type_filter == "general":
-        type_clause = "(t.tag_type IS NULL OR t.tag_type NOT IN ('character_name', 'person_identity'))"
-        params = (image_id,) if verified_only else (image_id, image_id)
-    else:
-        type_clause = "t.tag_type = ?"
-        params = (image_id, tag_type_filter) if verified_only else (image_id, image_id, tag_type_filter)
+def _get_or_create_thumbnail(image_id: int, file_path: str, max_dim: int = 512) -> str:
+    """Generates and disk-caches a lightweight JPEG thumbnail (~25-50 KB) for masonry grid cards."""
+    max_dim = max(128, min(1280, int(max_dim)))
+    try:
+        src_mtime = int(os.path.getmtime(file_path))
+    except OSError:
+        return file_path
 
-    if verified_only:
-        rows = conn.execute(
-            f"""
-            SELECT DISTINCT t.tag_name
-            FROM image_tag_mapping itm
-            JOIN tags t ON itm.tag_id = t.tag_id
-            WHERE itm.image_id = ? AND {type_clause}
-            ORDER BY t.tag_name
-            """,
-            params,
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            f"""
-            SELECT DISTINCT t.tag_name
-            FROM tags t
-            WHERE t.tag_id IN (
-                SELECT tag_id FROM image_tag_mapping WHERE image_id = ?
-                UNION
-                SELECT dtm.tag_id
-                FROM detection_tag_mapping dtm
-                JOIN detections d ON dtm.detection_id = d.detection_id
-                WHERE d.image_id = ?
-            ) AND {type_clause}
-            ORDER BY t.tag_name
-            """,
-            params,
-        ).fetchall()
-    return [r["tag_name"] for r in rows]
-
-
-def _fetch_face_identities_for_image(
-    conn: sqlite3.Connection,
-    image_id: int,
-) -> list[dict[str, Any]]:
-    det_rows = conn.execute(
-        "SELECT detection_id FROM detections WHERE image_id = ? ORDER BY detection_id",
-        (image_id,),
-    ).fetchall()
-    detection_ids = [r["detection_id"] for r in det_rows]
-    if not detection_ids:
-        return []
-
-    face_conn = _get_face_db_connection()
-    if face_conn is None:
-        return []
+    thumb_path = os.path.join(THUMB_CACHE_DIR, f"img_{image_id}_{max_dim}_{src_mtime}.jpg")
+    if os.path.isfile(thumb_path):
+        return thumb_path
 
     try:
-        placeholders = ",".join("?" for _ in detection_ids)
-        rows = face_conn.execute(
+        with Image.open(file_path) as im:
+            im = ImageOps.exif_transpose(im)
+            if max(im.size) <= max_dim and file_path.lower().endswith((".jpg", ".jpeg")):
+                return file_path
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            tmp_path = f"{thumb_path}.{uuid.uuid4().hex}.tmp"
+            im.save(tmp_path, format="JPEG", quality=82, optimize=True)
+            os.replace(tmp_path, thumb_path)
+        return thumb_path
+    except Exception:
+        return file_path
+
+
+def fetch_images_ui_metadata_batch(image_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    """
+    Fetches Stage 4 modal metadata (description, tags, characters, persons, person_identities)
+    for ALL matched image_ids in 1 SQLite connection + 1 Face Vault connection (eliminates N+1 queries).
+    """
+    unique_ids = list(dict.fromkeys(int(i) for i in image_ids))
+    if not unique_ids:
+        return {}
+
+    ph = ",".join("?" for _ in unique_ids)
+
+    meta_by_img: Dict[int, Dict[str, Any]] = {iid: {} for iid in unique_ids}
+    desc_by_img: Dict[int, List[str]] = defaultdict(list)
+    img_tags_global: Dict[int, List[Tuple[str, str]]] = defaultdict(list)
+    img_tags_local: Dict[int, List[Tuple[str, str]]] = defaultdict(list)
+    det_to_img: Dict[int, int] = {}
+
+    with _get_db_connection(read_only=True) as conn:
+        # 1. Image metadata JSON
+        for row in conn.execute(
+            f"SELECT image_id, metadata FROM images WHERE image_id IN ({ph})",
+            unique_ids,
+        ):
+            raw = row["metadata"]
+            if raw:
+                try:
+                    meta_by_img[row["image_id"]] = json.loads(raw)
+                except json.JSONDecodeError:
+                    meta_by_img[row["image_id"]] = {}
+
+        # 2. Detections (IDs for face vault + Qwen3-VL descriptions)
+        for row in conn.execute(
+            f"SELECT detection_id, image_id, description FROM detections WHERE image_id IN ({ph}) ORDER BY detection_id",
+            unique_ids,
+        ):
+            iid = row["image_id"]
+            det_to_img[row["detection_id"]] = iid
+            desc = (row["description"] or "").strip()
+            if desc and desc not in desc_by_img[iid]:
+                desc_by_img[iid].append(desc)
+
+        # 3. Global image_tag_mapping tags
+        for row in conn.execute(
             f"""
-            SELECT DISTINCT fi.identity_id, fi.identity_name
-            FROM face_sightings fs
-            JOIN face_identities fi ON fs.identity_id = fi.identity_id
-            WHERE fs.detection_id IN ({placeholders})
-            ORDER BY fi.identity_id
+            SELECT itm.image_id, t.tag_name, COALESCE(t.tag_type, '') AS tag_type
+            FROM image_tag_mapping itm
+            JOIN tags t ON itm.tag_id = t.tag_id
+            WHERE itm.image_id IN ({ph})
             """,
-            detection_ids,
-        ).fetchall()
-        return [
-            {"identity_id": r["identity_id"], "name": r["identity_name"]}
-            for r in rows
-            if r["identity_name"]
-        ]
-    except sqlite3.Error:
-        return []
-    finally:
-        face_conn.close()
+            unique_ids,
+        ):
+            img_tags_global[row["image_id"]].append((row["tag_name"], row["tag_type"]))
 
+        # 4. Local detection_tag_mapping tags
+        for row in conn.execute(
+            f"""
+            SELECT d.image_id, t.tag_name, COALESCE(t.tag_type, '') AS tag_type
+            FROM detections d
+            JOIN detection_tag_mapping dtm ON d.detection_id = dtm.detection_id
+            JOIN tags t ON dtm.tag_id = t.tag_id
+            WHERE d.image_id IN ({ph})
+            """,
+            unique_ids,
+        ):
+            img_tags_local[row["image_id"]].append((row["tag_name"], row["tag_type"]))
 
-def fetch_image_ui_metadata(image_id: int) -> dict[str, Any]:
-    """Returns description, general tags, characters, and persons for Stage 4 modal."""
-    with _get_db_connection() as conn:
-        img_row = conn.execute(
-            "SELECT metadata FROM images WHERE image_id = ?",
-            (image_id,),
-        ).fetchone()
-
-        meta = {}
-        if img_row and img_row["metadata"]:
+    # 5. Batched Face Vault identities lookup
+    faces_by_img: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    if det_to_img:
+        face_conn = _get_face_db_connection(read_only=True)
+        if face_conn is not None:
             try:
-                meta = json.loads(img_row["metadata"])
-            except json.JSONDecodeError:
-                meta = {}
+                all_det_ids = list(det_to_img.keys())
+                det_ph = ",".join("?" for _ in all_det_ids)
+                seen_pair: Dict[int, set] = defaultdict(set)
+                for row in face_conn.execute(
+                    f"""
+                    SELECT fs.detection_id, fi.identity_id, fi.identity_name
+                    FROM face_sightings fs
+                    JOIN face_identities fi ON fs.identity_id = fi.identity_id
+                    WHERE fs.detection_id IN ({det_ph})
+                    ORDER BY fi.identity_id
+                    """,
+                    all_det_ids,
+                ):
+                    if not row["identity_name"]:
+                        continue
+                    iid = det_to_img.get(row["detection_id"])
+                    if iid is not None and row["identity_id"] not in seen_pair[iid]:
+                        seen_pair[iid].add(row["identity_id"])
+                        faces_by_img[iid].append({
+                            "identity_id": row["identity_id"],
+                            "name": row["identity_name"],
+                        })
+            except sqlite3.Error:
+                pass
+            finally:
+                face_conn.close()
 
-        # Description: prefer human-edited description, else join Qwen3-VL descriptions
+    # Assemble per-image payload matching exact original semantics
+    output: Dict[int, Dict[str, Any]] = {}
+    for iid in unique_ids:
+        meta = meta_by_img.get(iid, {})
         description = meta.get("description")
         if description is None:
-            det_rows = conn.execute(
-                """
-                SELECT DISTINCT description
-                FROM detections
-                WHERE image_id = ? AND description IS NOT NULL AND TRIM(description) != ''
-                """,
-                (image_id,),
-            ).fetchall()
-            description = "\n".join(r["description"].strip() for r in det_rows)
+            description = "\n".join(desc_by_img.get(iid, []))
 
-        tags = _fetch_tags_by_type(conn, image_id, bool(meta.get("tags_verified")), "general")
-        characters = _fetch_tags_by_type(conn, image_id, bool(meta.get("characters_verified")), "character_name")
+        g_pairs = img_tags_global.get(iid, [])
+        l_pairs = img_tags_local.get(iid, [])
 
-        face_identities = _fetch_face_identities_for_image(conn, image_id)
-        person_tags = _fetch_tags_by_type(conn, image_id, bool(meta.get("persons_verified")), "person_identity")
+        def _collect(verified_only: bool, mode: str) -> List[str]:
+            source = g_pairs if verified_only else (g_pairs + l_pairs)
+            matched = set()
+            for t_name, t_type in source:
+                if mode == "general":
+                    if t_type not in ("character_name", "person_identity"):
+                        matched.add(t_name)
+                elif t_type == mode:
+                    matched.add(t_name)
+            return sorted(matched)
 
-        # Keep vault identity names first so positional renaming maps cleanly to face_identities
-        persons: list[str] = []
+        tags = _collect(bool(meta.get("tags_verified")), "general")
+        characters = _collect(bool(meta.get("characters_verified")), "character_name")
+        person_tags = _collect(bool(meta.get("persons_verified")), "person_identity")
+        face_identities = faces_by_img.get(iid, [])
+
+        persons: List[str] = []
         seen_persons = set()
         for ident in face_identities:
             name = ident["name"].strip()
@@ -323,13 +433,26 @@ def fetch_image_ui_metadata(image_id: int) -> dict[str, Any]:
                 seen_persons.add(name.lower())
                 persons.append(name)
 
-    return {
-        "description": description,
-        "tags": tags,
-        "characters": characters,
-        "persons": persons,
-        "person_identities": face_identities,
-    }
+        output[iid] = {
+            "description": description,
+            "tags": tags,
+            "characters": characters,
+            "persons": persons,
+            "person_identities": face_identities,
+        }
+
+    return output
+
+
+def fetch_image_ui_metadata(image_id: int) -> dict[str, Any]:
+    """Single-image wrapper (backwards-compatible)."""
+    return fetch_images_ui_metadata_batch([image_id]).get(image_id, {
+        "description": "",
+        "tags": [],
+        "characters": [],
+        "persons": [],
+        "person_identities": [],
+    })
 
 
 def _sync_tag_group(
@@ -377,15 +500,10 @@ def _rename_face_identities_in_vault(
     original_identities: list[dict[str, Any]],
     updated_persons: list[str],
 ) -> list[dict[str, Any]]:
-    """
-    If an image has detected faces in face_vault.db and the user edits their names
-    in-place, renames those face_identities in face_vault.db and updates matching
-    detection_tag_mapping entries in image_pipeline.db.
-    """
     if not original_identities:
         return []
 
-    face_conn = _get_face_db_connection()
+    face_conn = _get_face_db_connection(read_only=False)
     if face_conn is None:
         return original_identities
 
@@ -453,7 +571,7 @@ def update_image_metadata_db(
     original_person_identities: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Persists edited description, tags, characters, and persons to SQLite & face_vault.db."""
-    with _get_db_connection() as conn:
+    with _get_db_connection(read_only=False) as conn:
         row = conn.execute(
             "SELECT metadata FROM images WHERE image_id = ?",
             (image_id,),
@@ -476,7 +594,6 @@ def update_image_metadata_db(
             (json.dumps(meta), image_id),
         )
 
-        # 1. Sync General Tags
         _sync_tag_group(
             conn=conn,
             image_id=image_id,
@@ -486,7 +603,6 @@ def update_image_metadata_db(
             clear_params=(),
         )
 
-        # 2. Sync Characters (character_name)
         _sync_tag_group(
             conn=conn,
             image_id=image_id,
@@ -496,7 +612,6 @@ def update_image_metadata_db(
             clear_params=("character_name",),
         )
 
-        # 3. Rename any detected faces in face_vault.db & sync Persons (person_identity)
         updated_identities = _rename_face_identities_in_vault(
             conn=conn,
             image_id=image_id,
@@ -513,6 +628,9 @@ def update_image_metadata_db(
         )
 
         conn.commit()
+
+    # Invalidate cached text search results whenever metadata/tags change
+    text_search_cache.clear()
 
     return {
         "status": "updated",
@@ -536,16 +654,21 @@ async def read_index():
 
 @app.get("/api/random-bg")
 async def get_random_bg():
-    try:
-        files = [
-            f for f in os.listdir(BG_DIR)
-            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-        ]
-        if not files:
-            return JSONResponse({"url": ""})
-        return JSONResponse({"url": f"/static/backgrounds/{random.choice(files)}"})
-    except Exception:
+    global bg_files_cache
+    now = time.monotonic()
+    cached_ts, files = bg_files_cache
+    if (now - cached_ts) > 60.0 or not files:
+        try:
+            files = [
+                f for f in os.listdir(BG_DIR)
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+            ]
+            bg_files_cache = (now, files)
+        except Exception:
+            files = []
+    if not files:
         return JSONResponse({"url": ""})
+    return JSONResponse({"url": f"/static/backgrounds/{random.choice(files)}"})
 
 
 @app.get("/api/weights")
@@ -556,11 +679,24 @@ async def get_active_weights(request: Request):
 
 
 @app.get("/api/media/{image_id}")
-async def serve_image(image_id: int):
+async def serve_image(
+    image_id: int,
+    thumb: bool = Query(False),
+    max_dim: int = Query(512, ge=128, le=1280),
+):
     file_path = await asyncio.to_thread(get_image_file_path, image_id)
     if not file_path or not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="Image file not found on disk.")
-    return FileResponse(file_path)
+
+    target_path = (
+        await asyncio.to_thread(_get_or_create_thumbnail, image_id, file_path, max_dim)
+        if thumb
+        else file_path
+    )
+    return FileResponse(
+        target_path,
+        headers={"Cache-Control": "private, max-age=3600"}
+    )
 
 
 @app.post("/api/search")
@@ -570,7 +706,7 @@ async def search_endpoint(
     search_id: str = Form(default_factory=lambda: uuid.uuid4().hex),
     min_score: float = Form(0.45),
     top_k: int = Form(12),
-    detection_confidence: float = Form(0.15),
+    detection_confidence: float = Form(0.18),
     require_text_match: bool = Form(False),
     image_weight: Optional[float] = Form(None),
     text_weight: Optional[float] = Form(None),
@@ -580,8 +716,6 @@ async def search_endpoint(
     if not clean_query and image is None:
         raise HTTPException(status_code=400, detail="Provide a text query or an image.")
 
-    # Clamp numeric hyperparameters to safe bounds; keep image/text weights as None
-    # when not explicitly provided so SearchEngine uses learned RankNet ratios.
     search_params = {
         "min_score": max(0.0, min(1.0, min_score)),
         "top_k": max(1, min(100, top_k)),
@@ -590,6 +724,24 @@ async def search_endpoint(
         "image_weight": max(0.0, min(1.0, image_weight)) if image_weight is not None else None,
         "text_weight": max(0.0, min(1.0, text_weight)) if text_weight is not None else None,
     }
+
+    orchestrator: ALICE_Orchestrator = request.app.state.orchestrator
+
+    # Fast cache hit for repeated Text-Only searches (auto-invalidated on DB/weights change)
+    text_cache_key = None
+    if image is None and clean_query:
+        db_sig = get_db_file_signature(DB_PATH)
+        weights_ver = str(orchestrator.weight_registry.get_config().get("version", "default"))
+        text_cache_key = (
+            clean_query.lower(),
+            round(search_params["min_score"], 4),
+            search_params["top_k"],
+            weights_ver,
+            db_sig,
+        )
+        cached_resp = text_search_cache.get(text_cache_key)
+        if cached_resp is not None:
+            return cached_resp
 
     temp_image_path = None
     if image is not None:
@@ -601,7 +753,6 @@ async def search_endpoint(
             f.write(await image.read())
 
     cancel_event = threading.Event()
-    orchestrator: ALICE_Orchestrator = request.app.state.orchestrator
 
     def _sync_search() -> dict:
         try:
@@ -617,32 +768,34 @@ async def search_endpoint(
                 require_text_match=search_params["require_text_match"],
                 image_weight=search_params["image_weight"],
                 text_weight=search_params["text_weight"],
-                verbose=DEBUG_SEARCH,
+                verbose=False,
                 cancel_event=cancel_event,
             )
-
-            if DEBUG_SEARCH:
-                print_search_results(
-                    raw_output,
-                    dump_json_path=DEBUG_JSON_PATH,
-                    search_params=search_params,
-                )
 
             if cancel_event.is_set():
                 return {"results": [], "cancelled": True}
 
+            matches = raw_output.get("matches", [])
+            matched_ids = [m["image_id"] for m in matches]
+            ui_meta_batch = fetch_images_ui_metadata_batch(matched_ids)
+
             formatted_results = []
-            for match in raw_output.get("matches", []):
+            for match in matches:
                 img_id = match["image_id"]
                 img_path = match.get("image_path", "")
+                if img_path:
+                    media_path_cache.set(img_id, img_path)
                 filename = os.path.basename(img_path) if img_path else f"ALICE_image_{img_id}.jpg"
-                ui_meta = fetch_image_ui_metadata(img_id)
+                ui_meta = ui_meta_batch.get(img_id, {
+                    "description": "", "tags": [], "characters": [], "persons": [], "person_identities": []
+                })
 
                 formatted_results.append({
                     "id": str(img_id),
                     "filename": filename,
                     "url": f"/api/media/{img_id}",
                     "file_url": f"/api/media/{img_id}",
+                    "thumb_url": f"/api/media/{img_id}?thumb=1",
                     "description": ui_meta["description"],
                     "tags": ui_meta["tags"],
                     "characters": ui_meta["characters"],
@@ -652,12 +805,21 @@ async def search_endpoint(
                     "match_reasons": match.get("match_reasons", []),
                 })
 
-            return {
+            response_payload = {
                 "search_mode": str(raw_output.get("search_mode") or ""),
                 "weights_version": str((raw_output.get("query_analysis") or {}).get("weights_version", "default")),
                 "total_matches": int(raw_output.get("total_matches", len(formatted_results))),
                 "results": formatted_results,
             }
+
+            if DEBUG_SEARCH:
+                threading.Thread(
+                    target=print_search_results,
+                    args=(raw_output, DEBUG_JSON_PATH, search_params),
+                    daemon=True,
+                ).start()
+
+            return response_payload
         finally:
             if temp_image_path and os.path.exists(temp_image_path):
                 try:
@@ -675,16 +837,24 @@ async def search_endpoint(
     active_searches[search_id] = {"task": task, "cancel_event": cancel_event}
 
     try:
+        # Zero-delay return when task completes while still polling client disconnect every 200ms
         while not task.done():
-            if await request.is_disconnected():
-                cancel_event.set()
-                task.cancel()
-                raise HTTPException(status_code=499, detail="Search cancelled by client.")
-            await asyncio.sleep(0.2)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+                break
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    task.cancel()
+                    raise HTTPException(status_code=499, detail="Search cancelled by client.")
 
         result = await task
         if result.get("cancelled"):
             raise HTTPException(status_code=499, detail="Search cancelled.")
+
+        if text_cache_key is not None:
+            text_search_cache.set(text_cache_key, result)
+
         return result
     except asyncio.CancelledError:
         cancel_event.set()
@@ -722,5 +892,5 @@ if __name__ == "__main__":
         host="127.0.0.1",
         port=8000,
         reload=True,
-        reload_excludes=["temp_uploads/*", "databases/*", "configs/*", "*.db*", "search_debug.json"],
+        reload_excludes=["temp_uploads/*", "databases/*", "configs/*", "*.db*", "*.npz", "search_debug.json"],
     )

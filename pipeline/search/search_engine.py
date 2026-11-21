@@ -1,24 +1,35 @@
 import os
+import time
+import logging
 from typing import Dict, Any, List, Optional
 
-from .db_helpers import connect_duckdb_readonly
+from .db_helpers import VectorIndex, connect_sqlite_readonly
 from .visual_search import score_visual_candidates
 from .text_search import score_text_candidates
 from .weight_registry import WeightRegistry
 
+logger = logging.getLogger(__name__)
+
 
 class SearchEngine:
     """
-    Zero-write DuckDB search engine for ALICE.
+    Zero-write Hybrid Vector + Indexed SQLite Search Engine for ALICE.
     Consumes extracted in-memory features from ALICE_Orchestrator and ranks matching
     images across Image-Only, Text-Only, and Hybrid queries using trained weights.
     """
 
     def __init__(self,
                  db_path: str,
-                 weight_registry: Optional[WeightRegistry] = None):
+                 weight_registry: Optional[WeightRegistry] = None,
+                 enable_disk_cache: bool = True):
         self.db_path = db_path
         self.weight_registry = weight_registry or WeightRegistry()
+        self.vector_index = VectorIndex(db_path=self.db_path, enable_disk_cache=enable_disk_cache)
+
+    def warmup(self) -> None:
+        """Pre-loads or builds the compact float16 VectorIndex (ideal during server startup)."""
+        if self.db_path and os.path.exists(self.db_path):
+            self.vector_index.ensure_fresh()
 
     def search(self,
                extracted: Dict[str, Any],
@@ -34,11 +45,12 @@ class SearchEngine:
         if not self.db_path or not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Main SQLite database not found: {self.db_path}")
 
+        t0 = time.perf_counter()
+        self.vector_index.ensure_fresh()
+
         cfg = self.weight_registry.get_config()
         fw = cfg["feature_weights"]
 
-        # Default hybrid balance to learned global_vec_sim vs text_vec_sim ratio
-        # unless the caller/UI explicitly provides image_weight & text_weight.
         if image_weight is None or text_weight is None:
             w_vis = float(fw.get("global_vec_sim", 0.60))
             w_txt = float(fw.get("text_vec_sim", 0.40))
@@ -53,9 +65,9 @@ class SearchEngine:
         has_text = bool(text_query and text_query.strip())
         search_mode = "hybrid" if (has_image and has_text) else ("image" if has_image else "text")
 
-        con = connect_duckdb_readonly(self.db_path)
         candidate_pool_limit = max(top_k * 4, 40)
 
+        con = connect_sqlite_readonly(self.db_path)
         try:
             visual_candidates: Dict[int, Dict[str, Any]] = {}
             text_candidates: Dict[int, Dict[str, Any]] = {}
@@ -68,6 +80,7 @@ class SearchEngine:
                     raw_sim_floor=raw_visual_sim_floor,
                     candidate_limit=candidate_pool_limit,
                     weights_cfg=cfg,
+                    vector_index=self.vector_index,
                 )
 
             if has_text:
@@ -78,6 +91,7 @@ class SearchEngine:
                     raw_sim_floor=raw_text_sim_floor,
                     candidate_limit=candidate_pool_limit,
                     weights_cfg=cfg,
+                    vector_index=self.vector_index,
                 )
 
             if search_mode == "image":
@@ -121,8 +135,12 @@ class SearchEngine:
         finally:
             con.close()
 
+        retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        logger.info(f"[SearchEngine] mode={search_mode} matches={len(final_matches)} retrieval={retrieval_ms:.2f} ms")
+
         query_analysis = self._summarize_query_analysis(extracted)
         query_analysis["weights_version"] = cfg.get("version", "default")
+        query_analysis["retrieval_ms"] = retrieval_ms
 
         return {
             "search_mode": search_mode,
@@ -152,8 +170,6 @@ class SearchEngine:
         w_img = image_weight / total_w
         w_txt = text_weight / total_w
 
-        # Scale learned interaction weights relative to the combined visual+text anchor
-        # so they contribute proportionally inside [0.0, 1.0] without clipping.
         anchor_scale = max(
             1e-6,
             float(fw.get("global_vec_sim", 1.0)) + float(fw.get("text_vec_sim", 1.0)),
@@ -175,10 +191,8 @@ class SearchEngine:
             t_score = t_entry["text_score"] if t_entry else 0.0
             is_dual = bool(v_entry and t_entry)
 
-            # Learned dual-modality bonus when both visual and text signals agree
             dual_boost = (w_dual * min(v_score, t_score) * 2.0) if (is_dual and t_score >= 0.35) else 0.0
 
-            # Learned identity_plus_context interaction: strong person/character hit + text context
             id_strength = 0.0
             if v_entry:
                 for det in v_entry.get("matched_detections", []):

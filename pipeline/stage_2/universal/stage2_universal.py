@@ -7,7 +7,9 @@ import base64
 import sqlite3
 import logging
 import traceback
-from typing import Optional, Dict, List, Union, Any, Set
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional, Dict, List, Union, Any, Set, Tuple
+
 try:
     from nltk.stem import WordNetLemmatizer
     _LEMMATIZER = WordNetLemmatizer()
@@ -20,7 +22,6 @@ from huggingface_hub import hf_hub_download
 from llama_cpp import Llama
 from llama_cpp.llama_chat_format import Llava15ChatHandler
 
-# Configure logging
 logging.basicConfig(level=logging.ERROR, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -33,19 +34,22 @@ _STOPWORDS = {
 
 class UniversalPipeline:
     """
-    Stage 2 Pipeline: Universal Object Analysis & Search Query Expansion using Qwen3-VL (GGUF).
-    - Image Mode: Analyzes non-character crops (Vehicles, Nature, City, Text, etc.).
-    - Text Mode: Expands user search queries into categories, tags, colors, keywords, and visual phrases.
+    Optimized Stage 2 Pipeline: Universal Object Analysis & Search Query Expansion using Qwen3-VL (GGUF).
+    - Adaptive image downscaling (448px general / 640px OCR) to slash vision prefill latency.
+    - Background CPU prefetching for base64 encoding while GPU decodes.
+    - Batched SQLite transactions (save_universal_batch).
     """
 
     def __init__(self,
                  hf_cache_dir: str,
                  db_path: Optional[str] = None,
                  device: str = "cpu",
-                 context_size: int = 2048,  # 2048 provides room for 768x768 image tokens + prompt context
-                 max_output_tokens: int = 256,
+                 context_size: int = 1024,          # Fits 448/640px vision tokens + compact prompt + output cleanly
+                 max_output_tokens: int = 128,
                  temperature: float = 0.1,
-                 load_vision: bool = True
+                 load_vision: bool = True,
+                 general_max_size: int = 448,
+                 ocr_max_size: int = 640
                  ):
         self.pipeline_name = "stage2_universal_pipeline"
 
@@ -60,9 +64,10 @@ class UniversalPipeline:
         self.context_size = context_size
         self.max_output_tokens = max_output_tokens
         self.temperature = temperature
-        self.model_repeat_penalty = 1.2
+        self.model_repeat_penalty = 1.15
+        self.general_max_size = general_max_size
+        self.ocr_max_size = ocr_max_size
 
-        # Initialize attributes to safely support cleanup
         self.llm = None
         self.chat_handler = None
 
@@ -71,7 +76,7 @@ class UniversalPipeline:
         self.load_model()
 
     def load_model(self) -> None:
-        """Downloads (if necessary) and initializes the Qwen3-VL GGUF model (and vision handler if enabled)."""
+        """Loads Qwen3-VL GGUF model (and vision handler if enabled) from cache."""
         try:
             os.makedirs(self.hf_cache_dir, exist_ok=True)
 
@@ -101,15 +106,17 @@ class UniversalPipeline:
                 self.chat_handler = None
                 logger.info("Skipping vision projector (load_vision=False) to save VRAM.")
 
-            logger.info("Loading Qwen3-VL into memory...")
+            n_threads = max(4, (os.cpu_count() or 8) // 2)
+            logger.info(f"Loading Qwen3-VL into memory (n_ctx={self.context_size}, n_threads={n_threads})...")
             self.llm = Llama(
                 model_path=llm_path,
                 chat_handler=self.chat_handler,
                 verbose=False,
                 repeat_penalty=self.model_repeat_penalty,
                 n_ctx=self.context_size,
+                n_batch=1024,
                 n_gpu_layers=-1 if self.is_on_gpu else 0,
-                n_threads=4,
+                n_threads=n_threads,
                 flash_attn=True
             )
             logger.info("Universal Model loaded successfully.")
@@ -132,7 +139,6 @@ class UniversalPipeline:
                 self.chat_handler = None
 
             gc.collect()
-
             if torch.cuda.is_available():
                 try:
                     torch.cuda.empty_cache()
@@ -141,7 +147,6 @@ class UniversalPipeline:
                     logger.error(f"CUDA empty cache error: {e}")
 
             logger.info("VRAM release complete.")
-
         except Exception as e:
             logger.error(f"Error releasing VRAM: {e}")
             logger.debug(traceback.format_exc())
@@ -149,26 +154,28 @@ class UniversalPipeline:
     # =========================================================================
     # IMAGE CROP ANALYSIS (INGEST & VISUAL SEARCH)
     # =========================================================================
-    def _image_to_base64(self, image_input: Union[str, Image.Image], max_size: int = 768) -> str:
-        """Reads, downscales, and converts an image to a base64 string."""
+    def _image_to_base64(self, image_input: Union[str, Image.Image], max_size: int = 448) -> str:
+        """Reads, downscales, and converts an image to a JPEG base64 data URI."""
         if isinstance(image_input, str):
             if not os.path.exists(image_input):
                 raise FileNotFoundError(f"Image not found at {image_input}")
-            img = Image.open(image_input)
+            with Image.open(image_input) as opened:
+                img = opened.convert('RGB')
         elif isinstance(image_input, Image.Image):
             img = image_input.copy()
+            if img.mode != 'RGB':
+                img = img.convert('RGB')
         else:
             raise TypeError("Expected image path as string or PIL Image object.")
 
-        if img.mode != 'RGB':
-            img = img.convert('RGB')
-
-        img.thumbnail((max_size, max_size))
+        if max(img.size) > max_size:
+            img.thumbnail((max_size, max_size), Image.Resampling.BILINEAR)
 
         buffer = io.BytesIO()
-        img.save(buffer, format="JPEG", quality=85)
+        img.save(buffer, format="JPEG", quality=82)
         encoded_string = base64.b64encode(buffer.getvalue()).decode('utf-8')
         buffer.close()
+        img.close()
 
         return f"data:image/jpeg;base64,{encoded_string}"
 
@@ -233,10 +240,11 @@ class UniversalPipeline:
                         t = t.strip().strip('"\'')
                         if '=' in t:
                             t = t.split('=')[-1].strip()
+                        t = re.sub(r'^\d+\.\s*', '', t).strip()
                         if t and t != '?':
                             cleaned_tags.append(t.lower())
 
-                    db_record["tags"] = cleaned_tags
+                    db_record["tags"] = list(dict.fromkeys(cleaned_tags))
 
             if category == "Text" and db_record["tags"]:
                 final_text_tags = ['text']
@@ -274,40 +282,23 @@ class UniversalPipeline:
 
         return raw_category.capitalize()
 
-    def process_crop(self,
-                     detection_id: int,
-                     crop_pil: Union[str, Image.Image],
-                     category: str,
-                     verbose: bool = False) -> Dict[str, Any]:
-        """Orchestrates base64 conversion, prompt building, VL inference, parsing, and database storage."""
-        if self.llm is None:
-            raise RuntimeError("LLM is not loaded. Call load_model() first.")
-        if not self.load_vision or self.chat_handler is None:
-            raise RuntimeError("Vision handler is not loaded. Initialize with load_vision=True to process images.")
-
-        if isinstance(crop_pil, Image.Image):
-            if crop_pil.width < 30 or crop_pil.height < 30:
-                logger.info(f"Skipping tiny crop ({crop_pil.width}x{crop_pil.height})")
-                return {}
-        elif isinstance(crop_pil, str):
-            with Image.open(crop_pil) as tmp_img:
-                if tmp_img.width < 30 or tmp_img.height < 30:
-                    logger.info(f"Skipping tiny crop ({tmp_img.width}x{tmp_img.height})")
-                    return {}
-
-        category = self._normalize_category(category)
-        image_data = self._image_to_base64(crop_pil)
+    def _infer_prepared_crop(self,
+                             detection_id: int,
+                             category: str,
+                             image_data: str,
+                             verbose: bool = False) -> Dict[str, Any]:
+        """Runs VLM inference on a pre-encoded base64 crop."""
         text_prompt = self._build_instruction(category)
-
         if verbose:
             print(text_prompt)
 
-        logger.info(f"Running Qwen3-VL inference for detection {detection_id} [{category}]...")
+        token_budget = max(self.max_output_tokens, 160) if category == "Text" else min(self.max_output_tokens, 110)
+
         response = self.llm.create_chat_completion(
             messages=[
                 {
                     "role": "system",
-                    "content": "You are a precise data-extraction AI. Follow the requested format exactly."
+                    "content": "You are a concise data-extraction AI. Follow the exact 2-line format."
                 },
                 {
                     "role": "user",
@@ -317,7 +308,7 @@ class UniversalPipeline:
                     ]
                 }
             ],
-            max_tokens=self.max_output_tokens,
+            max_tokens=token_budget,
             temperature=self.temperature,
             repeat_penalty=self.model_repeat_penalty
         )
@@ -330,6 +321,34 @@ class UniversalPipeline:
         if verbose:
             print(parsed_record)
 
+        return parsed_record
+
+    def process_crop(self,
+                     detection_id: int,
+                     crop_pil: Union[str, Image.Image],
+                     category: str,
+                     verbose: bool = False,
+                     auto_save: bool = True) -> Dict[str, Any]:
+        """Orchestrates base64 conversion, prompt building, VL inference, parsing, and DB storage."""
+        if self.llm is None:
+            raise RuntimeError("LLM is not loaded. Call load_model() first.")
+        if not self.load_vision or self.chat_handler is None:
+            raise RuntimeError("Vision handler is not loaded. Initialize with load_vision=True to process images.")
+
+        if isinstance(crop_pil, Image.Image):
+            if crop_pil.width < 30 or crop_pil.height < 30:
+                return {}
+        elif isinstance(crop_pil, str):
+            with Image.open(crop_pil) as tmp_img:
+                if tmp_img.width < 30 or tmp_img.height < 30:
+                    return {}
+
+        norm_cat = self._normalize_category(category)
+        target_size = self.ocr_max_size if norm_cat == "Text" else self.general_max_size
+        image_data = self._image_to_base64(crop_pil, max_size=target_size)
+
+        parsed_record = self._infer_prepared_crop(detection_id, norm_cat, image_data, verbose=verbose)
+
         if not parsed_record.get("tags"):
             logger.warning(
                 f"Detection {detection_id} yielded no tags "
@@ -337,41 +356,104 @@ class UniversalPipeline:
             )
             return parsed_record
 
-        if self.db_path:
-            self.save_universal_data(
-                detection_id=detection_id,
-                parsed_record=parsed_record
-            )
+        if auto_save and self.db_path:
+            self.save_universal_data(detection_id=detection_id, parsed_record=parsed_record)
 
         return parsed_record
+
+    def process_batch(self,
+                      items: List[Tuple[int, Union[str, Image.Image], str]],
+                      verbose: bool = False,
+                      db_flush_every: int = 25,
+                      cancel_check=None
+                      ) -> Dict[int, Dict[str, Any]]:
+        """
+        Processes a list of (detection_id, crop_pil, category) items:
+        - Prefetches base64 JPEG encoding on background CPU threads while GPU runs VLM inference.
+        - Flushes parsed results to SQLite in batched ACID transactions.
+        """
+        if self.llm is None:
+            raise RuntimeError("LLM is not loaded. Call load_model() first.")
+        if not self.load_vision or self.chat_handler is None:
+            raise RuntimeError("Vision handler is not loaded.")
+        if not items:
+            return {}
+
+        results_map: Dict[int, Dict[str, Any]] = {}
+        pending_db: List[Tuple[int, Dict[str, Any]]] = []
+
+        def _prep_item(item: Tuple[int, Union[str, Image.Image], str]) -> Optional[Tuple[int, str, str]]:
+            det_id, crop_obj, raw_cat = item
+            if isinstance(crop_obj, Image.Image) and (crop_obj.width < 30 or crop_obj.height < 30):
+                return None
+            norm_cat = self._normalize_category(raw_cat)
+            target_size = self.ocr_max_size if norm_cat == "Text" else self.general_max_size
+            b64_uri = self._image_to_base64(crop_obj, max_size=target_size)
+            return det_id, norm_cat, b64_uri
+
+        # Bounded sliding-window prefetch (4 items ahead) keeps RAM usage minimal
+        prefetch_window = 4
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = []
+            next_submit = 0
+
+            while next_submit < min(prefetch_window, len(items)):
+                futures.append(pool.submit(_prep_item, items[next_submit]))
+                next_submit += 1
+
+            idx = 0
+            while idx < len(futures):
+                if cancel_check is not None:
+                    cancel_check()
+
+                prepared = futures[idx].result()
+                futures[idx] = None  # Free future reference immediately
+
+                if next_submit < len(items):
+                    futures.append(pool.submit(_prep_item, items[next_submit]))
+                    next_submit += 1
+
+                idx += 1
+                if prepared is None:
+                    continue
+
+                det_id, norm_cat, b64_uri = prepared
+                parsed = self._infer_prepared_crop(det_id, norm_cat, b64_uri, verbose=verbose)
+                results_map[det_id] = parsed
+
+                if self.db_path and parsed.get("tags"):
+                    pending_db.append((det_id, parsed))
+                    if len(pending_db) >= db_flush_every:
+                        self.save_universal_batch(pending_db)
+                        pending_db.clear()
+
+        if self.db_path and pending_db:
+            self.save_universal_batch(pending_db)
+            pending_db.clear()
+
+        return results_map
 
     # =========================================================================
     # TEXT-ONLY QUERY EXPANSION (TEXT & HYBRID SEARCH)
     # =========================================================================
-    
     def _lemmatize_word(self, word: str) -> str:
         w = re.sub(r"[^a-z0-9]+", "", word.lower())
         if not w or len(w) <= 1:
             return ""
         if _LEMMATIZER is not None:
             try:
-                # Try noun lemma first, then verb lemma (handles plurals & gerunds)
                 lemma = _LEMMATIZER.lemmatize(w, pos="n")
                 if lemma == w:
                     lemma = _LEMMATIZER.lemmatize(w, pos="v")
                 return lemma
             except LookupError:
                 pass
-        # Minimal fallback if WordNet corpus isn't present
         if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
             return w[:-1]
         return w
 
     def normalize_expanded_tags(self, raw_tag_lines: List[str], include_phrases: bool = True) -> List[str]:
-        """
-        Turns Qwen's TAGS output into deduplicated atomic terms and underscore phrases
-        using lightweight NLP lemmatization instead of a static synonym table.
-        """
+        """Turns Qwen's TAGS output into deduplicated atomic terms and underscore phrases."""
         result: List[str] = []
         seen: Set[str] = set()
 
@@ -384,7 +466,6 @@ class UniversalPipeline:
             if not item or not item.strip():
                 continue
 
-            # Split phrases/clauses into clean word tokens
             parts = re.split(r"[\s_\-/]+", item.strip().lower())
             lemmas = [
                 lem for p in parts
@@ -393,11 +474,9 @@ class UniversalPipeline:
             if not lemmas:
                 continue
 
-            # 1. Individual normalized words
             for tok in lemmas:
                 _push(tok)
 
-            # 2. Compound underscore forms for multi-word terms
             if include_phrases and len(lemmas) >= 2:
                 if len(lemmas) >= 3:
                     _push("_".join(lemmas[:2]))
@@ -410,7 +489,7 @@ class UniversalPipeline:
                                      valid_categories: Optional[List[str]] = None) -> str:
         """Compact delimiter prompt (~100 tokens) to minimize KV cache and decode latency."""
         cats_str = ", ".join(
-            valid_categories or ["Person", "Character", "Vehicle", "Nature", "City", "Text", "Accessory" "Clothes"]
+            valid_categories or ["Person", "Character", "Vehicle", "Nature", "City", "Text", "Accessory", "Clothes"]
         )
 
         return (
@@ -425,31 +504,11 @@ class UniversalPipeline:
             f"TAGS: [5-10 lowercase object/attribute tags, NO colors]\n"
             f"COLORS: [explicit colors only, else empty]\n"
             f"KEYWORDS: [exact names/brands/OCR or empty]\n"
-            f"VISUAL_QUERIES: [2-3 short visual phrases" 
-            f" (under 10 words each) for image-text embedding]"
+            f"VISUAL_QUERIES: [2-3 short visual phrases (under 10 words each) for image-text embedding]"
         )
-
-        # return (
-        #         f"Extract visual search terms from this query: \"{text_query}\"\n\n"
-        #         f"Rules:\n"
-        #         f"No explanations, numbering, or key=value pairs. "
-        #         f"Include Danbooru tags (e.g., red_hair, 1girl) for anime queries, and exact names/brands/OCR in KEYWORDS. "
-        #         f"- CATEGORIES: pick 1-3 matching categories from [{cats_str}].\n"
-        #         f"- TAGS: comma-separated singular visual words and short underscore phrases (e.g. blue, sky, outdoor, blue_sky). No filler words (\"this\", \"that\", \"person\", \"image\", \"photo\", \"with\").\n"
-        #         f"- COLORS: comma-separated dominant color names if implied, else leave blank.\n"
-        #         f"- KEYWORDS: 1-3 exact words or short phrases to match in descriptions/OCR, else leave blank.\n"
-        #         f"- VISUAL_QUERIES: 1-2 concise visual descriptions (under 10 words each) for image-text embedding.\n\n"
-        #         f"Output ONLY these 5 lines:\n"
-        #         f"CATEGORIES: [matching valid categories or empty]\n"
-        #         f"TAGS: [5-10 lowercase object/attribute tags, NO colors]\n"
-        #         f"COLORS: [explicit colors only, else empty]\n"
-        #         f"KEYWORDS: [exact names/brands/OCR or empty]\n"
-        #         f"VISUAL_QUERIES: [1-2 short visual phrases]"
-        #     )
 
     @staticmethod
     def _parse_bracket_list(raw_value: str) -> List[str]:
-        """Cleans a comma-separated delimiter line into a deduplicated lowercase list."""
         cleaned = raw_value.strip().strip('[]')
         if not cleaned or cleaned.lower() in ("none", "n/a", "null", "empty"):
             return []
@@ -465,7 +524,6 @@ class UniversalPipeline:
         return list(dict.fromkeys(items))
 
     def _parse_text_expansion(self, raw_output: str, original_query: str) -> Dict[str, Any]:
-        """Parses the 5-line delimiter response and builds a safe fallback if needed."""
         parsed = {
             "original_query": original_query.strip(),
             "categories": [],
@@ -494,27 +552,15 @@ class UniversalPipeline:
                         parsed[key] = self._parse_bracket_list(line_stripped[split_idx:])
                         break
 
-            # Normalize categories to match DB conventions (lowercase for SQL comparisons)
             parsed["categories"] = list(dict.fromkeys(
                 self._normalize_category(c).lower() for c in parsed["categories"]
             ))
 
-            # # Expand multi-word tags with Danbooru underscore variants (e.g., "blue hair" -> "blue_hair")
-            # expanded_tags = []
-            # for tag in parsed["tags"] + parsed["colors"] + parsed["keywords"]:
-            #     expanded_tags.append(tag)
-            #     if " " in tag:
-            #         expanded_tags.append(tag.replace(" ", "_"))
-            #     elif "_" in tag:
-            #         expanded_tags.append(tag.replace("_", " "))
-
-            # Normalize and expand tags into clean atomic terms + Danbooru underscore variants
             expanded_tags = self.normalize_expanded_tags(
-                                raw_tag_lines=parsed["tags"] + parsed["colors"] + parsed["keywords"],
-                                include_phrases=True
-                            )
+                raw_tag_lines=parsed["tags"] + parsed["colors"] + parsed["keywords"],
+                include_phrases=True
+            )
 
-            # Drop hallucinated colors if the query has no color or strong lighting terms
             query_lower = original_query.lower()
             lighting_cues = {"night", "dark", "sunset", "sunrise", "snow", "golden", "neon", "monochrome", "bw", "black and white"}
             has_lighting_cue = any(cue in query_lower for cue in lighting_cues)
@@ -523,22 +569,18 @@ class UniversalPipeline:
                 if c in query_lower or has_lighting_cue
             ]
 
-            # Fallback: include non-stopword tokens from the original query
             if not expanded_tags:
                 raw_tokens = re.findall(r"[a-zA-Z0-9_'-]+", original_query.lower())
                 expanded_tags = [t for t in raw_tokens if len(t) > 1 and t not in _STOPWORDS]
 
             parsed["tags"] = list(dict.fromkeys(expanded_tags))
 
-            # Ensure visual_queries always has concise phrases for OWLv2's 16-token encoder
             if not parsed["visual_queries"]:
                 parsed["visual_queries"] = [original_query.strip()]
             elif original_query.strip().lower() not in [q.lower() for q in parsed["visual_queries"]]:
-                # Keep original query first if it is already concise (<= 10 words)
                 if len(original_query.strip().split()) <= 10:
                     parsed["visual_queries"].insert(0, original_query.strip())
 
-            # Cap visual queries to 3 to keep Stage 1 embedding fast
             parsed["visual_queries"] = parsed["visual_queries"][:3]
 
         except Exception as e:
@@ -551,10 +593,7 @@ class UniversalPipeline:
                           text_query: str,
                           valid_categories: Optional[List[str]] = None,
                           verbose: bool = False) -> Dict[str, Any]:
-        """
-        Expands a user text query into structured search filters and short visual phrases
-        for DuckDB tag/description filtering and OWLv2 text-to-image embedding search.
-        """
+        """Expands a user text query into structured search filters and visual phrases."""
         if self.llm is None:
             raise RuntimeError("LLM is not loaded. Call load_model() first.")
         if not text_query or not text_query.strip():
@@ -601,8 +640,13 @@ class UniversalPipeline:
     # =========================================================================
     # DATABASE PERSISTENCE
     # =========================================================================
-    def _get_or_create_tag(self, cursor: sqlite3.Cursor, tag_name: str, tag_type: str) -> int:
-        """Helper to manage the shared vocabulary and retrieve the tag_id."""
+    def _get_or_create_tag(self,
+                           cursor: sqlite3.Cursor,
+                           tag_name: str,
+                           tag_type: str,
+                           cache: Optional[Dict[str, int]] = None) -> int:
+        if cache is not None and tag_name in cache:
+            return cache[tag_name]
         cursor.execute(
             "INSERT OR IGNORE INTO tags (tag_name, tag_type) VALUES (?, ?)",
             (tag_name, tag_type)
@@ -611,37 +655,42 @@ class UniversalPipeline:
         result = cursor.fetchone()
         if not result:
             raise RuntimeError(f"Database error: Could not retrieve tag_id for {tag_name}")
-
+        if cache is not None:
+            cache[tag_name] = result[0]
         return result[0]
 
-    def save_universal_data(self,
-                            detection_id: int,
-                            parsed_record: Dict[str, Any],
-                            confidence: float = 1.0) -> None:
-        """Saves Stage 2 Universal data in a single ACID-compliant transaction."""
-        if not self.db_path:
+    def save_universal_batch(self,
+                             batch_entries: List[Tuple[int, Dict[str, Any]]],
+                             confidence: float = 1.0) -> None:
+        """Persists a batch of Stage 2 Universal records in one ACID transaction."""
+        if not self.db_path or not batch_entries:
             return
 
         with sqlite3.connect(self.db_path, timeout=30.0) as conn:
             cursor = conn.cursor()
             cursor.execute("PRAGMA foreign_keys = ON;")
+            cursor.execute("PRAGMA synchronous = NORMAL;")
+            cursor.execute("PRAGMA temp_store = MEMORY;")
 
-            description = parsed_record.get("description", "")
-            if description:
-                cursor.execute(
-                    "UPDATE detections SET description = ? WHERE detection_id = ?",
-                    (description, detection_id)
-                )
-
+            tag_cache: Dict[str, int] = {}
+            desc_updates = []
             mappings_to_insert = []
-            tag_type = parsed_record.get("category", "General Object")
 
-            for tag in parsed_record.get("tags", []):
-                tag_id = self._get_or_create_tag(cursor, tag, tag_type)
-                mappings_to_insert.append(
-                    (detection_id, tag_id, self.pipeline_name, confidence)
+            for detection_id, parsed_record in batch_entries:
+                description = parsed_record.get("description", "")
+                if description:
+                    desc_updates.append((description, detection_id))
+
+                tag_type = parsed_record.get("category", "General Object")
+                for tag in parsed_record.get("tags", []):
+                    tag_id = self._get_or_create_tag(cursor, tag, tag_type, cache=tag_cache)
+                    mappings_to_insert.append((detection_id, tag_id, self.pipeline_name, confidence))
+
+            if desc_updates:
+                cursor.executemany(
+                    "UPDATE detections SET description = ? WHERE detection_id = ?",
+                    desc_updates
                 )
-
             if mappings_to_insert:
                 cursor.executemany(
                     """
@@ -651,6 +700,13 @@ class UniversalPipeline:
                     """,
                     mappings_to_insert
                 )
+
+    def save_universal_data(self,
+                            detection_id: int,
+                            parsed_record: Dict[str, Any],
+                            confidence: float = 1.0) -> None:
+        """Single-detection persistence wrapper (backwards-compatible)."""
+        self.save_universal_batch([(detection_id, parsed_record)], confidence=confidence)
 
     def __del__(self):
         self.release_vram()
@@ -816,3 +872,31 @@ if __name__ == "__main__":
         logger.error(f"Image not found at {sample_image}")
 
     del pipeline
+
+
+# if __name__ == "__main__":
+#     from dotenv import dotenv_values
+
+#     config = dotenv_values(".env")
+#     hf_cache = config.get('HF_CUSTOM_CACHE', './models')
+#     image_dir = config.get('IMAGES', '.')
+#     device_type = "cuda" if torch.cuda.is_available() else "cpu"
+
+#     pipeline = UniversalPipeline(
+#         hf_cache_dir=hf_cache,
+#         db_path=None,
+#         device=device_type
+#     )
+
+#     sample_image = os.path.join(image_dir, 'cropped', 'sample7_crop_4_object_con_0.25.png')
+#     if os.path.exists(sample_image):
+#         image = Image.open(sample_image).convert("RGB")
+#         output = pipeline.process_crop(
+#             detection_id=1,
+#             crop_pil=image,
+#             category="Vehicle",
+#             verbose=True
+#         )
+#         logger.info(f"Final output: {output}")
+
+#     del pipeline

@@ -74,12 +74,12 @@ document.addEventListener('DOMContentLoaded', () => {
         top_k: 12,
         image_weight: 0.60,
         text_weight: 0.40,
-        detection_confidence: 0.15,
+        detection_confidence: 0.18,
         require_text_match: false,
     };
 
     // --- State Tracking & Backend Variables ---
-    const TEST_MODE = false ; // Set to true for offline UI/layout testing
+    const TEST_MODE = false;
 
     let lastSearchQuery = "";
     let lastImageName = "";
@@ -87,6 +87,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let hasPreviousResults = false;
     let isSearchingNow = false;
     let activeModalCard = null;
+    let activeModalRequestToken = 0;
 
     let loadingInterval;
     let mockFetchTimer;
@@ -431,12 +432,19 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        const fragment = document.createDocumentFragment();
+
         items.forEach((item, index) => {
+            const fullUrl = item.url ?? item.file_url ?? '#';
+            const thumbUrl = item.thumb_url || fullUrl;
+
             const card = document.createElement('div');
             card.className = 'masonry-item';
             card.dataset.id = item.id ?? `item_${index}`;
             card.dataset.filename = item.filename ?? `ALICE_image_${index + 1}.jpg`;
-            card.dataset.fileUrl = item.file_url ?? item.url ?? '#';
+            card.dataset.fileUrl = item.file_url ?? fullUrl;
+            card.dataset.fullUrl = fullUrl;
+            card.dataset.thumbUrl = thumbUrl;
             card.dataset.description = item.description ?? '';
             card.dataset.tags = Array.isArray(item.tags) ? item.tags.join(', ') : (item.tags ?? '');
             card.dataset.characters = Array.isArray(item.characters) ? item.characters.join(', ') : (item.characters ?? '');
@@ -444,13 +452,26 @@ document.addEventListener('DOMContentLoaded', () => {
             card.dataset.personIdentities = JSON.stringify(item.person_identities ?? []);
 
             const img = document.createElement('img');
-            img.src = item.url;
+            img.src = thumbUrl;
             img.alt = card.dataset.filename;
             img.loading = 'lazy';
+            img.decoding = 'async';
+            img.fetchPriority = index < 6 ? 'high' : 'low';
+
+            // Seamless fallback to original URL if thumbnail generation fails
+            if (thumbUrl !== fullUrl) {
+                img.addEventListener('error', () => {
+                    if (img.dataset.fallbackTried) return;
+                    img.dataset.fallbackTried = '1';
+                    img.src = fullUrl;
+                });
+            }
 
             card.appendChild(img);
-            masonryGrid.appendChild(card);
+            fragment.appendChild(card);
         });
+
+        masonryGrid.appendChild(fragment);
     }
 
     searchBtn.addEventListener('click', async () => {
@@ -626,7 +647,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    // Clear All Button: Resets everything to Stage 1
     clearAllBtn.addEventListener('click', () => {
         searchBox.value = '';
         searchBox.style.height = 'auto';
@@ -660,10 +680,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function openModal(item) {
         activeModalCard = item;
+        const token = ++activeModalRequestToken;
         const imgEl = item.querySelector('img');
+        const fullUrl = item.dataset.fullUrl || item.dataset.fileUrl || (imgEl ? imgEl.src : '');
 
         modalFilename.textContent = item.dataset.filename || 'ALICE_image.jpg';
-        modalFileLink.href = item.dataset.fileUrl || '#';
+        modalFileLink.href = item.dataset.fileUrl || fullUrl || '#';
         modalDescription.value = item.dataset.description || '';
         modalTags.value = item.dataset.tags || '';
         if (modalCharacters) modalCharacters.value = item.dataset.characters || '';
@@ -671,8 +693,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (imgEl && imgEl.src) {
             if (modalRealImage) {
+                // Show cached thumbnail immediately for zero blank flicker
                 modalRealImage.src = imgEl.src;
                 modalRealImage.style.display = 'block';
+
+                // Seamlessly upgrade to crisp full-resolution original in background
+                if (fullUrl && fullUrl !== '#' && fullUrl !== imgEl.src) {
+                    const hiRes = new Image();
+                    hiRes.decoding = 'async';
+                    hiRes.onload = () => {
+                        if (token === activeModalRequestToken && imageModal.open) {
+                            modalRealImage.src = fullUrl;
+                        }
+                    };
+                    hiRes.src = fullUrl;
+                }
             }
             if (modalMockImage) {
                 modalMockImage.style.display = 'none';

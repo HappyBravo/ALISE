@@ -2,6 +2,7 @@ import io
 import os
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -11,7 +12,7 @@ from typing import List, Optional, Dict, Any
 from dotenv import dotenv_values
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -23,10 +24,8 @@ DB_PATH = DB_DIR / "image_pipeline.db"
 FACE_DB_PATH = DB_DIR / "face_vault.db"
 FACE_KEY = config.get("FACE_DB_KEY")
 
-_raw_hf_cache = config.get("HF_CUSTOM_CACHE") or "models_cache"
-HF_CACHE_DIR = str(
-    Path(_raw_hf_cache) if Path(_raw_hf_cache).is_absolute() else (PROJECT_ROOT / _raw_hf_cache)
-)
+CHARACTER_TAG_TYPES = ("character_name", "character")
+CANONICAL_CHARACTER_TYPE = "character_name"
 
 router = APIRouter()
 
@@ -68,6 +67,15 @@ def _get_tags_schema(conn: sqlite3.Connection) -> tuple[str, Optional[str]]:
     return name_col, type_col
 
 
+def _normalize_tag_type(raw_type: str) -> str:
+    t = (raw_type or "").strip().lower()
+    if t in CHARACTER_TAG_TYPES:
+        return CANONICAL_CHARACTER_TYPE
+    if t == "person_identity":
+        return "person_identity"
+    return t
+
+
 def _build_insert_sql(
     conn: sqlite3.Connection,
     table_name: str,
@@ -99,7 +107,7 @@ def _build_insert_sql(
             elif "verified" in c_low or "manual" in c_low or "active" in c_low:
                 final_cols.append(c_name)
                 final_vals.append(1)
-            elif "source" in c_low or "origin" in c_low:
+            elif "source" in c_low or "origin" in c_low or "pipeline" in c_low:
                 final_cols.append(c_name)
                 final_vals.append("human_curation")
             elif "time" in c_low or "date" in c_low or "created" in c_low or "updated" in c_low:
@@ -132,35 +140,82 @@ def _parse_metadata_dict(raw_meta: Optional[str], image_id: int) -> Dict[str, An
 
 def _sync_face_vault_rename(old_name: str, new_name: str) -> bool:
     """
-    Syncs a person rename to encrypted face_vault.db.
-    Returns False only if face vault is not configured or old_name has no biometric entry.
-    Raises RuntimeError on actual DB/encryption/import failures so SQLite rolls back cleanly.
+    Lightweight SQLite rename/merge directly on face_vault.db (no ONNX model load).
+    Returns False if face vault is unavailable or old_name has no biometric record.
+    Raises RuntimeError only on genuine SQLite errors so the parent transaction rolls back.
     """
-    if not FACE_KEY or not FACE_DB_PATH.exists():
+    if not FACE_DB_PATH.exists():
         return False
+
+    old_clean = old_name.strip()
+    new_clean = new_name.strip()
+    if not old_clean or not new_clean or old_clean.lower() == new_clean.lower():
+        return False
+
+    conn = sqlite3.connect(str(FACE_DB_PATH), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
     try:
-        from pipeline.stage_2.person.stage2_person import PersonPipeline
-        pp = PersonPipeline(
-            face_db_path=str(FACE_DB_PATH),
-            insightface_cache_dir=HF_CACHE_DIR,
-            encryption_key=FACE_KEY,
-        )
-        return bool(pp.rename_identity(old_name, new_name))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        conn.execute("BEGIN IMMEDIATE;")
+
+        old_row = conn.execute(
+            "SELECT identity_id FROM face_identities WHERE LOWER(identity_name) = ? LIMIT 1;",
+            (old_clean.lower(),),
+        ).fetchone()
+        if not old_row:
+            conn.execute("ROLLBACK;")
+            return False
+
+        old_id = old_row["identity_id"]
+        target_row = conn.execute(
+            "SELECT identity_id FROM face_identities WHERE LOWER(identity_name) = ? LIMIT 1;",
+            (new_clean.lower(),),
+        ).fetchone()
+
+        if target_row and target_row["identity_id"] != old_id:
+            target_id = target_row["identity_id"]
+            conn.execute(
+                "UPDATE face_sightings SET identity_id = ? WHERE identity_id = ?;",
+                (target_id, old_id),
+            )
+            conn.execute(
+                "UPDATE face_identities SET is_human_verified = 1 WHERE identity_id = ?;",
+                (target_id,),
+            )
+            conn.execute("DELETE FROM face_identities WHERE identity_id = ?;", (old_id,))
+        else:
+            conn.execute(
+                "UPDATE face_identities SET identity_name = ?, is_human_verified = 1 WHERE identity_id = ?;",
+                (new_clean, old_id),
+            )
+
+        conn.execute("COMMIT;")
+        return True
     except Exception as exc:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
         raise RuntimeError(f"Face vault rename failed ('{old_name}' -> '{new_name}'): {exc}")
+    finally:
+        conn.close()
 
 
 def ensure_curation_indexes() -> None:
-    """Creates lookup indexes so filtering 1,800+ images runs in milliseconds."""
+    """Creates lookup indexes and normalizes any legacy 'character' tag_type rows to 'character_name'."""
     if not DB_PATH.exists():
         return
     with db_connection(write=True) as conn:
-        name_col, _ = _get_tags_schema(conn)
+        name_col, type_col = _get_tags_schema(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_det_image_id ON detections(image_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_det_category ON detections(category);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dtm_det_id ON detection_tag_mapping(detection_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dtm_tag_id ON detection_tag_mapping(tag_id);")
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_tags_name ON tags({name_col});")
+        if type_col:
+            conn.execute(
+                f"UPDATE tags SET {type_col} = ? WHERE LOWER({type_col}) = 'character';",
+                (CANONICAL_CHARACTER_TYPE,),
+            )
 
 
 ensure_curation_indexes()
@@ -169,7 +224,9 @@ ensure_curation_indexes()
 @lru_cache(maxsize=600)
 def _render_thumbnail_bytes(full_path: str, mtime: float, max_dim: int = 240) -> bytes:
     with Image.open(full_path) as im:
-        im = im.convert("RGB")
+        im = ImageOps.exif_transpose(im)
+        if im.mode != "RGB":
+            im = im.convert("RGB")
         im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=80, optimize=True)
@@ -388,9 +445,15 @@ def list_images(
                               OR LOWER(COALESCE(d.description, '')) LIKE ?
                           )
                     )
+                    OR EXISTS (
+                        SELECT 1 FROM image_tag_mapping itm
+                        JOIN tags t ON itm.tag_id = t.tag_id
+                        WHERE itm.image_id = i.image_id
+                          AND (LOWER(t.{name_col}) LIKE ? OR LOWER(t.{name_col}) LIKE ?)
+                    )
                 )
             """)
-            params.extend([kw, kw_under, kw, raw_s, kw, kw_under, kw])
+            params.extend([kw, kw_under, kw, raw_s, kw, kw_under, kw, kw, kw_under])
 
         where_sql = " AND ".join(where_clauses)
 
@@ -422,20 +485,29 @@ def list_images(
         if image_ids:
             ph = ", ".join(["?"] * len(image_ids))
             type_cond = (
-                f"LOWER(t.{type_col}) IN ('person_identity', 'character') OR "
+                f"LOWER(t.{type_col}) IN ('person_identity', 'character_name', 'character') OR "
                 if type_col
                 else ""
             )
             tag_rows = conn.execute(
                 f"""
-                SELECT DISTINCT d.image_id, t.{name_col} AS tag_name
-                FROM detections d
-                JOIN detection_tag_mapping m ON d.detection_id = m.detection_id
-                JOIN tags t ON m.tag_id = t.tag_id
-                WHERE d.image_id IN ({ph})
-                  AND ({type_cond}LOWER(t.{name_col}) LIKE 'unknown_%');
+                SELECT DISTINCT image_id, tag_name
+                FROM (
+                    SELECT d.image_id, t.{name_col} AS tag_name
+                    FROM detections d
+                    JOIN detection_tag_mapping m ON d.detection_id = m.detection_id
+                    JOIN tags t ON m.tag_id = t.tag_id
+                    WHERE d.image_id IN ({ph})
+                      AND ({type_cond}LOWER(t.{name_col}) LIKE 'unknown_%')
+                    UNION
+                    SELECT itm.image_id, t.{name_col} AS tag_name
+                    FROM image_tag_mapping itm
+                    JOIN tags t ON itm.tag_id = t.tag_id
+                    WHERE itm.image_id IN ({ph})
+                      AND ({type_cond}LOWER(t.{name_col}) LIKE 'unknown_%')
+                );
                 """,
-                image_ids,
+                image_ids + image_ids,
             ).fetchall()
             for tr in tag_rows:
                 if len(id_map[tr["image_id"]]) < 3:
@@ -511,26 +583,35 @@ def get_image_detail(image_id: int) -> Dict[str, Any]:
             (image_id,),
         ).fetchall()
 
+        # Batch-load all tags for every detection on this image in 1 SQL query
+        tags_by_det: Dict[int, List[sqlite3.Row]] = defaultdict(list)
+        det_ids = [d["detection_id"] for d in dets]
+        if det_ids:
+            ph = ", ".join(["?"] * len(det_ids))
+            for row in conn.execute(
+                f"""
+                SELECT m.detection_id, t.{name_col} AS tag_name, {type_select}, m.confidence AS tag_conf
+                FROM detection_tag_mapping m
+                JOIN tags t ON m.tag_id = t.tag_id
+                WHERE m.detection_id IN ({ph})
+                ORDER BY m.confidence DESC, t.{name_col} ASC;
+                """,
+                det_ids,
+            ).fetchall():
+                tags_by_det[row["detection_id"]].append(row)
+
         det_list = []
         image_characters: List[str] = []
         image_persons: List[str] = []
 
         for d in dets:
-            det_id_str = str(d["detection_id"])
-            tags = conn.execute(
-                f"""
-                SELECT t.{name_col} AS tag_name, {type_select}
-                FROM detection_tag_mapping m
-                JOIN tags t ON m.tag_id = t.tag_id
-                WHERE m.detection_id = ?
-                ORDER BY t.{name_col} ASC;
-                """,
-                (d["detection_id"],),
-            ).fetchall()
+            det_id = d["detection_id"]
+            det_id_str = str(det_id)
+            tags = tags_by_det.get(det_id, [])
 
             cat_lower = (d["category"] or "").strip().lower()
-            person_name = ""
-            character_name = ""
+            person_names: List[str] = []
+            character_names: List[str] = []
             general_tags: List[str] = []
 
             for t in tags:
@@ -538,41 +619,62 @@ def get_image_detail(image_id: int) -> Dict[str, Any]:
                 t_type = (t["tag_type"] or "").strip().lower()
 
                 if t_type == "person_identity" or t_name.lower().startswith("unknown_face"):
-                    if not person_name:
-                        person_name = t_name
-                elif t_type == "character" or t_name.lower().startswith("unknown_character"):
-                    if not character_name:
-                        character_name = t_name
+                    if t_name not in person_names:
+                        person_names.append(t_name)
+                elif t_type in CHARACTER_TAG_TYPES or t_name.lower().startswith("unknown_character"):
+                    if t_name not in character_names:
+                        character_names.append(t_name)
                 else:
                     general_tags.append(t_name)
 
-            ov = curation_overrides.get(det_id_str, {})
-            if ov.get("character_name"):
-                character_name = ov["character_name"]
-            if ov.get("person_name"):
-                person_name = ov["person_name"]
+            ov = curation_overrides.get(det_id_str, {}) if isinstance(curation_overrides, dict) else {}
+            if isinstance(ov, dict) and "character_name" in ov:
+                ov_chars = [c.strip() for c in str(ov["character_name"] or "").split(",") if c.strip()]
+                character_names = ov_chars
+            if isinstance(ov, dict) and "person_name" in ov:
+                ov_persons = [p.strip() for p in str(ov["person_name"] or "").split(",") if p.strip()]
+                person_names = ov_persons
 
-            general_tags = [
-                g for g in general_tags
-                if g not in {person_name, character_name}
-            ]
+            identity_set = {x.lower() for x in (person_names + character_names)}
+            general_tags = [g for g in general_tags if g.lower() not in identity_set]
 
-            if character_name and character_name not in image_characters:
-                image_characters.append(character_name)
-            if person_name and person_name not in image_persons:
-                image_persons.append(person_name)
+            for cn in character_names:
+                if cn not in image_characters:
+                    image_characters.append(cn)
+            for pn in person_names:
+                if pn not in image_persons:
+                    image_persons.append(pn)
 
             det_list.append({
-                "detection_id": d["detection_id"],
+                "detection_id": det_id,
                 "category": cat_lower,
                 "bbox": json.loads(d["bbox"]) if d["bbox"] else [],
                 "confidence": round(float(d["confidence"] or 0.0), 4),
                 "description": d["description"] or "",
-                "person_name": person_name,
-                "character_name": character_name,
+                "person_name": ", ".join(person_names),
+                "character_name": ", ".join(character_names),
                 "general_tags": general_tags,
                 "tags": [{"name": t["tag_name"], "type": t["tag_type"]} for t in tags],
             })
+
+        # Also merge any verified image-level character/person tags saved from Main UI (image_tag_mapping)
+        img_level_rows = conn.execute(
+            f"""
+            SELECT t.{name_col} AS tag_name, {type_select}
+            FROM image_tag_mapping itm
+            JOIN tags t ON itm.tag_id = t.tag_id
+            WHERE itm.image_id = ?
+            ORDER BY t.{name_col} ASC;
+            """,
+            (image_id,),
+        ).fetchall()
+        for r in img_level_rows:
+            t_name = r["tag_name"]
+            t_type = (r["tag_type"] or "").strip().lower()
+            if t_type in CHARACTER_TAG_TYPES and t_name not in image_characters:
+                image_characters.append(t_name)
+            elif t_type == "person_identity" and t_name not in image_persons:
+                image_persons.append(t_name)
 
     return {
         "image_id": img["image_id"],
@@ -613,12 +715,13 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
     old_clean = req.old_name.strip().lower()
     old_under = "_".join(old_clean.split())
     new_clean = "_".join(req.new_name.strip().lower().split())
+    canonical_type = _normalize_tag_type(req.tag_type)
 
     if not old_clean or not new_clean:
         raise HTTPException(status_code=400, detail="Both current tag and new name are required.")
     if old_clean == new_clean or old_under == new_clean:
         raise HTTPException(status_code=400, detail="New name must be different from the current tag.")
-    if req.tag_type not in {"person_identity", "character"}:
+    if canonical_type not in {"person_identity", CANONICAL_CHARACTER_TYPE}:
         raise HTTPException(status_code=400, detail=f"Invalid tag_type '{req.tag_type}'.")
 
     try:
@@ -655,7 +758,7 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
                 if type_col:
                     conn.execute(
                         f"UPDATE tags SET {type_col} = ? WHERE tag_id = ?;",
-                        (req.tag_type, target_tag_id),
+                        (canonical_type, target_tag_id),
                     )
 
                 for det_id in affected_det_ids:
@@ -675,6 +778,11 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
                                 f"Failed to link detection #{det_id} to tag '{new_clean}'."
                             )
 
+                conn.execute(
+                    "UPDATE OR IGNORE image_tag_mapping SET tag_id = ?, is_human_verified = 1 WHERE tag_id = ?;",
+                    (target_tag_id, old_tag_id),
+                )
+                conn.execute("DELETE FROM image_tag_mapping WHERE tag_id = ?;", (old_tag_id,))
                 conn.execute("DELETE FROM detection_tag_mapping WHERE tag_id = ?;", (old_tag_id,))
                 conn.execute("DELETE FROM tags WHERE tag_id = ?;", (old_tag_id,))
             else:
@@ -682,7 +790,7 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
                 if type_col:
                     cur = conn.execute(
                         f"UPDATE tags SET {name_col} = ?, {type_col} = ? WHERE tag_id = ?;",
-                        (new_clean, req.tag_type, old_tag_id),
+                        (new_clean, canonical_type, old_tag_id),
                     )
                 else:
                     cur = conn.execute(
@@ -692,7 +800,6 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
                 if cur.rowcount != 1:
                     raise RuntimeError(f"Failed to update tag row for '{exact_old_name}'.")
 
-            # Verify every affected detection is now linked to target_tag_id before committing
             if affected_det_ids:
                 ph = ", ".join(["?"] * len(affected_det_ids))
                 linked_cnt = conn.execute(
@@ -708,12 +815,11 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
                         f"Integrity check failed: expected {len(set(affected_det_ids))} linked detections, found {linked_cnt}."
                     )
 
-            # Sync curation_overrides in images.metadata
             by_image: Dict[int, List[int]] = {}
             for r in affected_rows:
                 by_image.setdefault(r["image_id"], []).append(r["detection_id"])
 
-            override_key = "character_name" if req.tag_type == "character" else "person_name"
+            override_key = "character_name" if canonical_type == CANONICAL_CHARACTER_TYPE else "person_name"
             for img_id, det_ids in by_image.items():
                 img_row = conn.execute(
                     "SELECT metadata FROM images WHERE image_id = ?;", (img_id,)
@@ -728,15 +834,15 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
                     (json.dumps(img_meta), img_id),
                 )
 
-            # Sync encrypted face vault inside the transaction; any failure rolls back SQLite
             vault_updated = False
-            if req.tag_type == "person_identity":
+            if canonical_type == "person_identity":
                 vault_updated = _sync_face_vault_rename(exact_old_name, new_clean)
 
         return {
             "status": "ok",
             "old_name": exact_old_name,
             "new_name": new_clean,
+            "tag_type": canonical_type,
             "updated_detections": len(set(affected_det_ids)),
             "face_vault_synced": vault_updated,
         }
@@ -754,8 +860,19 @@ def rename_identity(req: RenameIdentityRequest) -> Dict[str, Any]:
 def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str, Any]:
     clean_cat = req.category.strip().lower()
     clean_desc = req.description.strip()
-    clean_person = "_".join((req.person_name or "").strip().lower().split())
-    clean_char = "_".join((req.character_name or "").strip().lower().split())
+
+    clean_persons = list(dict.fromkeys(
+        "_".join(p.strip().lower().split())
+        for p in (req.person_name or "").split(",")
+        if p.strip()
+    ))
+    clean_chars = list(dict.fromkeys(
+        "_".join(c.strip().lower().split())
+        for c in (req.character_name or "").split(",")
+        if c.strip()
+    ))
+    clean_person_str = ", ".join(clean_persons)
+    clean_char_str = ", ".join(clean_chars)
 
     if not clean_cat:
         raise HTTPException(status_code=400, detail="Category cannot be empty.")
@@ -772,7 +889,7 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
                 raise HTTPException(status_code=404, detail=f"Detection #{detection_id} not found.")
             image_id = det_row["image_id"]
 
-            # 1. Read existing identity tags on this detection
+            # 1. Read existing identity tags on this detection (supports both character_name & legacy character)
             existing_rows = conn.execute(
                 f"""
                 SELECT t.{name_col} AS tag_name, {type_select}
@@ -792,11 +909,11 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
             old_char_tags = {
                 r["tag_name"].lower()
                 for r in existing_rows
-                if (r["tag_type"] or "").lower() == "character"
+                if (r["tag_type"] or "").lower() in CHARACTER_TAG_TYPES
                 or r["tag_name"].lower().startswith("unknown_character")
             }
 
-            # 2. Update detections row and verify it succeeded
+            # 2. Update detections row
             det_cols = {r["name"] for r in conn.execute("PRAGMA table_info(detections);").fetchall()}
             if "is_human_verified" in det_cols:
                 cur = conn.execute(
@@ -820,8 +937,8 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
             img_meta = _parse_metadata_dict(img_row["metadata"], image_id)
             overrides = img_meta.setdefault("curation_overrides", {})
             overrides[str(detection_id)] = {
-                "character_name": clean_char,
-                "person_name": clean_person,
+                "character_name": clean_char_str,
+                "person_name": clean_person_str,
             }
             cur_img = conn.execute(
                 "UPDATE images SET metadata = ? WHERE image_id = ?;",
@@ -830,10 +947,8 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
             if cur_img.rowcount != 1:
                 raise RuntimeError(f"Failed to update metadata on image #{image_id}.")
 
-            # 4. Build deduplicated (tag_name, tag_type) list
-            stale_identities = (old_person_tags - ({clean_person} if clean_person else set())) | (
-                old_char_tags - ({clean_char} if clean_char else set())
-            )
+            # 4. Build deduplicated (tag_name, tag_type) list using canonical 'character_name'
+            stale_identities = (old_person_tags - set(clean_persons)) | (old_char_tags - set(clean_chars))
             general_tags = [
                 "_".join(t.strip().lower().split())
                 for t in req.tags
@@ -842,15 +957,15 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
 
             ordered_tags: List[tuple[str, str]] = []
             if clean_cat == "character":
-                if clean_char:
-                    ordered_tags.append((clean_char, "character"))
-                if clean_person:
-                    ordered_tags.append((clean_person, "person_identity"))
+                for cn in clean_chars:
+                    ordered_tags.append((cn, CANONICAL_CHARACTER_TYPE))
+                for pn in clean_persons:
+                    ordered_tags.append((pn, "person_identity"))
             else:
-                if clean_person:
-                    ordered_tags.append((clean_person, "person_identity"))
-                if clean_char:
-                    ordered_tags.append((clean_char, "character"))
+                for pn in clean_persons:
+                    ordered_tags.append((pn, "person_identity"))
+                for cn in clean_chars:
+                    ordered_tags.append((cn, CANONICAL_CHARACTER_TYPE))
 
             for gt in general_tags:
                 ordered_tags.append((gt, "general"))
@@ -862,7 +977,7 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
                     seen.add(t_name)
                     final_tags.append((t_name, t_type))
 
-            # 5. Rewrite detection_tag_mapping strictly (no silent IGNORE)
+            # 5. Rewrite detection_tag_mapping strictly
             conn.execute("DELETE FROM detection_tag_mapping WHERE detection_id = ?;", (detection_id,))
 
             for tag_name, tag_type in final_tags:
@@ -872,7 +987,7 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
 
                 if row:
                     tag_id = row["tag_id"]
-                    if type_col and tag_type in ("person_identity", "character"):
+                    if type_col and tag_type in ("person_identity", CANONICAL_CHARACTER_TYPE):
                         conn.execute(
                             f"UPDATE tags SET {type_col} = ? WHERE tag_id = ?;",
                             (tag_type, tag_id),
@@ -896,7 +1011,7 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
                 if cur_map.rowcount != 1:
                     raise RuntimeError(f"Failed to map tag '{tag_name}' to detection #{detection_id}.")
 
-            # 6. Verify final mapping count matches expected tags before committing
+            # 6. Verify final mapping count
             verified_count = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM detection_tag_mapping WHERE detection_id = ?;",
                 (detection_id,),
@@ -906,18 +1021,19 @@ def update_detection(detection_id: int, req: UpdateDetectionRequest) -> Dict[str
                     f"Integrity check failed: expected {len(final_tags)} tag mappings, stored {verified_count}."
                 )
 
-            # 7. Sync face_vault.db if a person identity was renamed on this box
-            if clean_person and old_person_tags:
+            # 7. Sync face_vault.db if a single person identity was renamed on this box
+            if len(clean_persons) == 1 and old_person_tags:
+                new_p = clean_persons[0]
                 for old_p in old_person_tags:
-                    if old_p != clean_person:
-                        _sync_face_vault_rename(old_p, clean_person)
+                    if old_p != new_p:
+                        _sync_face_vault_rename(old_p, new_p)
 
         return {
             "status": "ok",
             "detection_id": detection_id,
             "category": clean_cat,
-            "person_name": clean_person,
-            "character_name": clean_char,
+            "person_name": clean_person_str,
+            "character_name": clean_char_str,
             "tags": [t[0] for t in final_tags],
         }
     except HTTPException:
@@ -944,7 +1060,6 @@ def delete_detection(detection_id: int) -> Dict[str, Any]:
                 raise HTTPException(status_code=404, detail=f"Detection #{detection_id} not found.")
             image_id = det_row["image_id"]
 
-            # 1. Remove curation_overrides entry if present
             img_row = conn.execute(
                 "SELECT metadata FROM images WHERE image_id = ?;", (image_id,)
             ).fetchone()
@@ -958,7 +1073,6 @@ def delete_detection(detection_id: int) -> Dict[str, Any]:
                             (json.dumps(img_meta), image_id),
                         )
 
-            # 2. Remove mappings and delete detection row
             conn.execute(
                 "DELETE FROM detection_tag_mapping WHERE detection_id = ?;",
                 (detection_id,),
@@ -970,7 +1084,6 @@ def delete_detection(detection_id: int) -> Dict[str, Any]:
             if cur_del.rowcount != 1:
                 raise RuntimeError(f"Failed to delete detection #{detection_id}.")
 
-            # 3. Clean up orphaned auto-generated unknown_* tags with zero remaining mappings
             conn.execute(
                 f"""
                 DELETE FROM tags

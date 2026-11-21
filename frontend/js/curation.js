@@ -25,6 +25,13 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function splitNameList(str) {
+  return String(str || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function showToast(msg, isError = false) {
   const toast = document.getElementById("toast");
   toast.textContent = msg;
@@ -417,10 +424,10 @@ function setupTagAutocomplete() {
    4. Filters, Lightweight Thumbnails & Image Detail Loading
    ============================================================================ */
 let knownCategories = [
-              "accessory", "animal", "character", "city", "clothes",
-              "food", "nature", "objects", "person", "text", "universal", "vehicle"
-              ];
-              
+  "accessory", "animal", "character", "city", "clothes",
+  "food", "nature", "objects", "person", "text", "universal", "vehicle"
+];
+
 async function initFilters() {
   const [filtersRes, catsRes] = await Promise.all([
     fetch(`${API_BASE}/filters`, { cache: "no-store" }),
@@ -454,7 +461,7 @@ async function initFilters() {
   bar.innerHTML = "";
   const combined = [
     ...(data.unknown_persons || []).map((x) => ({ ...x, type: "person_identity" })),
-    ...(data.unknown_characters || []).map((x) => ({ ...x, type: "character" })),
+    ...(data.unknown_characters || []).map((x) => ({ ...x, type: "character_name" })),
   ];
 
   combined.slice(0, 18).forEach((item) => {
@@ -511,6 +518,7 @@ async function loadImages(offset = 0) {
       return;
     }
 
+    const fragment = document.createDocumentFragment();
     data.items.forEach((item, idx) => {
       const div = document.createElement("div");
       div.className = "thumb-card";
@@ -524,17 +532,18 @@ async function loadImages(offset = 0) {
         .join("");
 
       div.innerHTML = `
-        <img src="${API_BASE}/thumbnail/${item.image_id}" loading="lazy" alt="${escapeHtml(item.file_name)}" />
+        <img src="${API_BASE}/thumbnail/${item.image_id}" loading="lazy" decoding="async" alt="${escapeHtml(item.file_name)}" />
         <div class="thumb-name" title="${escapeHtml(item.file_name)}">${escapeHtml(item.file_name)}</div>
         <div>${badges}</div>
       `;
       div.onclick = () => selectImage(item.image_id);
-      list.appendChild(div);
+      fragment.appendChild(div);
 
       if (idx === 0 && !currentDetail) {
         selectImage(item.image_id);
       }
     });
+    list.appendChild(fragment);
   } catch (err) {
     if (err.name !== "AbortError") {
       document.getElementById("total-label").textContent = "Error loading";
@@ -591,7 +600,9 @@ function renderIdentitySummaryCards() {
       .join("");
     charList.querySelectorAll(".char-chip").forEach((chip) => {
       chip.onclick = () => {
-        const matchDet = getVisibleDetections().find((d) => d.character_name === chip.dataset.name);
+        const matchDet = getVisibleDetections().find((d) =>
+          splitNameList(d.character_name).includes(chip.dataset.name)
+        );
         if (matchDet) {
           selectedDetId = selectedDetId === matchDet.detection_id ? null : matchDet.detection_id;
           renderDetections();
@@ -611,7 +622,9 @@ function renderIdentitySummaryCards() {
       .join("");
     personList.querySelectorAll(".person-chip").forEach((chip) => {
       chip.onclick = () => {
-        const matchDet = getVisibleDetections().find((d) => d.person_name === chip.dataset.name);
+        const matchDet = getVisibleDetections().find((d) =>
+          splitNameList(d.person_name).includes(chip.dataset.name)
+        );
         if (matchDet) {
           selectedDetId = selectedDetId === matchDet.detection_id ? null : matchDet.detection_id;
           renderDetections();
@@ -756,7 +769,7 @@ function renderDetections() {
     if (unk) {
       document.getElementById("old-id-input").value = unk.name;
       document.getElementById("cluster-type").value = unk.name.startsWith("unknown_character")
-        ? "character"
+        ? "character_name"
         : "person_identity";
       break;
     }
@@ -766,13 +779,16 @@ function renderDetections() {
     const isSelected = d.detection_id === selectedDetId;
     const card = document.createElement("div");
     card.className = "card" + (isSelected ? " selected-det" : "");
-    
+
     const tagList = Array.isArray(d.general_tags)
       ? d.general_tags
       : d.tags
-          .filter((t) => t.type !== "person_identity" && t.type !== "character")
+          .filter((t) => {
+            const tt = (t.type || "").toLowerCase();
+            return tt !== "person_identity" && tt !== "character_name" && tt !== "character";
+          })
           .map((t) => t.name);
-    
+
     const tagStr = tagList.join(", ");
     const w = d.bbox && d.bbox.length === 4 ? Math.round(d.bbox[2] - d.bbox[0]) : 0;
     const h = d.bbox && d.bbox.length === 4 ? Math.round(d.bbox[3] - d.bbox[1]) : 0;

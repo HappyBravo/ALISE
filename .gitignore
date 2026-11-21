@@ -16,3 +16,4 @@ test*.py
 training/*/*.json
 ***.zip
 ***backup***
+temp_uploads/

@@ -1,11 +1,10 @@
-import os
-import json
-from typing import Dict, Any, List, Optional
+import sqlite3
+from typing import Dict, Any, List, Optional, Set, Tuple
 
-import duckdb
-
-from .db_helpers import build_color_match_sql
+from .db_helpers import VectorIndex
 from .weight_registry import WeightRegistry, DEFAULT_SCORING_CONFIG
+
+GENERIC_STOP_TAGS = {"person", "people", "character", "characters", "object", "image", "photo", "picture"}
 
 
 def _resolve_weights_cfg(weights_cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -17,17 +16,21 @@ def _resolve_weights_cfg(weights_cfg: Optional[Dict[str, Any]]) -> Dict[str, Any
         return DEFAULT_SCORING_CONFIG
 
 
-def score_text_candidates(con: duckdb.DuckDBPyConnection,
+def score_text_candidates(con: Any,
                           text_expansion: Dict[str, Any],
                           text_vectors: List[List[float]],
                           raw_sim_floor: float,
                           candidate_limit: int,
-                          weights_cfg: Optional[Dict[str, Any]] = None) -> Dict[int, Dict[str, Any]]:
+                          weights_cfg: Optional[Dict[str, Any]] = None,
+                          vector_index: Optional[VectorIndex] = None) -> Dict[int, Dict[str, Any]]:
     """
     Scores images against Qwen3-VL expanded tags, verbatim keywords (OCR/descriptions/names),
-    dominant colors in images.metadata, target categories, named identities, and SigLIP 2
-    text embeddings using normalized trained weights.
+    dominant colors, target categories, named identities, and SigLIP 2 text embeddings
+    using normalized trained weights.
     """
+    if vector_index is None:
+        raise ValueError("vector_index is required for optimized score_text_candidates().")
+
     cfg = _resolve_weights_cfg(weights_cfg)
     pw = cfg["pipeline_weights"]
     univ_w = pw["universal"]
@@ -35,176 +38,117 @@ def score_text_candidates(con: duckdb.DuckDBPyConnection,
     person_w = pw["person"]
     char_w = pw["character"]
 
-    GENERIC_STOP_TAGS = {"person", "people", "character", "characters", "object", "image", "photo", "picture"}
+    tags = [t.strip().lower() for t in text_expansion.get("tags", []) if t.strip().lower() not in GENERIC_STOP_TAGS]
+    keywords = [k.strip().lower() for k in text_expansion.get("keywords", []) if k.strip().lower() not in GENERIC_STOP_TAGS]
+    colors = [c.strip().lower() for c in text_expansion.get("colors", []) if c and c.strip()]
+    categories = [c.strip().lower() for c in text_expansion.get("categories", []) if c and c.strip()]
 
-    tags = [t for t in text_expansion.get("tags", []) if t.strip().lower() not in GENERIC_STOP_TAGS]
-    keywords = [k for k in text_expansion.get("keywords", []) if k.strip().lower() not in GENERIC_STOP_TAGS]
-    colors = text_expansion.get("colors", [])
-    categories = text_expansion.get("categories", [])
+    # 1. Exact BLAS Vector Similarity across ALL images & detections (~3-8 ms)
+    vec_sim_map: Dict[int, float] = vector_index.max_text_vector_sim_by_image(text_vectors) if text_vectors else {}
 
-    params: List[Any] = []
-
-    # 1. Semantic Vector CTE (Global + Local SigLIP 2 Embeddings)
-    if text_vectors:
-        vec_dim = len(text_vectors[0])
-        global_sims = [
-            f"list_cosine_similarity(CAST(json(i.global_vector) AS FLOAT[{vec_dim}]), CAST(? AS FLOAT[{vec_dim}]))"
-            for _ in text_vectors
-        ]
-        local_sims = [
-            f"list_cosine_similarity(CAST(json(d.local_vector) AS FLOAT[{vec_dim}]), CAST(? AS FLOAT[{vec_dim}]))"
-            for _ in text_vectors
-        ]
-        global_expr = global_sims[0] if len(global_sims) == 1 else f"GREATEST({', '.join(global_sims)})"
-        local_expr = local_sims[0] if len(local_sims) == 1 else f"GREATEST({', '.join(local_sims)})"
-
-        vec_cte = f"""
-            vector_scores AS (
-                SELECT image_id, MAX(sim) AS vector_sim
-                FROM (
-                    SELECT i.image_id, {global_expr} AS sim
-                    FROM sqlite_db.images i
-                    WHERE i.global_vector IS NOT NULL
-                      AND i.global_vector != '[]'
-                      AND json_array_length(json(i.global_vector)) = {vec_dim}
-                    UNION ALL
-                    SELECT d.image_id, {local_expr} AS sim
-                    FROM sqlite_db.detections d
-                    WHERE d.local_vector IS NOT NULL
-                      AND d.local_vector != '[]'
-                      AND json_array_length(json(d.local_vector)) = {vec_dim}
-                )
-                GROUP BY image_id
-            )
-        """
-        params.extend(text_vectors)
-        params.extend(text_vectors)
-    else:
-        vec_cte = "vector_scores AS (SELECT NULL::INTEGER AS image_id, 0.0::DOUBLE AS vector_sim WHERE FALSE)"
-
-    # 2. Expanded Tag Overlap CTE (Global + Local mappings, tracking named person/character hits)
-    if tags:
+    # 2. Expanded Tag Overlap via indexed SQLite (Global + Local mappings)
+    # img_id -> (matched_tag_count, tag_names_list, named_person_hit, named_char_hit)
+    tag_map: Dict[int, Tuple[int, List[str], float, float]] = {}
+    if tags and isinstance(con, sqlite3.Connection):
         tag_ph = ", ".join(["?"] * len(tags))
-        tag_cte = f"""
-            tag_scores AS (
-                SELECT
-                    image_id,
-                    COUNT(DISTINCT tag_id) AS matched_tags,
-                    LIST(DISTINCT tag_name) AS tag_names,
-                    MAX(CASE WHEN tag_type = 'person_identity' AND LOWER(tag_name) NOT LIKE 'unknown_face%' THEN 1.0 ELSE 0.0 END) AS named_person_hit,
-                    MAX(CASE WHEN tag_type = 'character' AND LOWER(tag_name) NOT LIKE 'unknown_character%' THEN 1.0 ELSE 0.0 END) AS named_char_hit
-                FROM (
-                    SELECT itm.image_id, t.tag_id, t.tag_name, LOWER(COALESCE(t.tag_type, '')) AS tag_type
-                    FROM sqlite_db.image_tag_mapping itm
-                    JOIN sqlite_db.tags t ON itm.tag_id = t.tag_id
-                    WHERE LOWER(t.tag_name) IN ({tag_ph})
-                    UNION ALL
-                    SELECT d.image_id, t.tag_id, t.tag_name, LOWER(COALESCE(t.tag_type, '')) AS tag_type
-                    FROM sqlite_db.detections d
-                    JOIN sqlite_db.detection_tag_mapping dtm ON d.detection_id = dtm.detection_id
-                    JOIN sqlite_db.tags t ON dtm.tag_id = t.tag_id
-                    WHERE LOWER(t.tag_name) IN ({tag_ph})
-                )
-                GROUP BY image_id
+        rows = con.execute(
+            f"""
+            SELECT image_id, tag_id, tag_name, LOWER(COALESCE(tag_type, '')) AS tag_type
+            FROM (
+                SELECT itm.image_id, t.tag_id, t.tag_name, t.tag_type
+                FROM image_tag_mapping itm
+                JOIN tags t ON itm.tag_id = t.tag_id
+                WHERE LOWER(t.tag_name) IN ({tag_ph})
+                UNION ALL
+                SELECT d.image_id, t.tag_id, t.tag_name, t.tag_type
+                FROM detections d
+                JOIN detection_tag_mapping dtm ON d.detection_id = dtm.detection_id
+                JOIN tags t ON dtm.tag_id = t.tag_id
+                WHERE LOWER(t.tag_name) IN ({tag_ph})
             )
-        """
-        params.extend(tags)
-        params.extend(tags)
-    else:
-        tag_cte = """
-            tag_scores AS (
-                SELECT
-                    NULL::INTEGER AS image_id,
-                    0 AS matched_tags,
-                    []::VARCHAR[] AS tag_names,
-                    0.0::DOUBLE AS named_person_hit,
-                    0.0::DOUBLE AS named_char_hit
-                WHERE FALSE
-            )
-        """
+            """,
+            tags + tags
+        ).fetchall()
 
-    # 3. Verbatim Keyword CTE (Matches OCR text / Qwen descriptions / partial names)
-    if keywords:
-        desc_conds = " OR ".join(["COALESCE(d.description, '') ILIKE ?"] * len(keywords))
-        tag_conds = " OR ".join(["t.tag_name ILIKE ?"] * len(keywords))
-        kw_cte = f"""
-            keyword_scores AS (
-                SELECT image_id, COUNT(*) AS kw_hits
-                FROM (
-                    SELECT d.image_id
-                    FROM sqlite_db.detections d
-                    WHERE {desc_conds}
-                    UNION ALL
-                    SELECT d.image_id
-                    FROM sqlite_db.detections d
-                    JOIN sqlite_db.detection_tag_mapping dtm ON d.detection_id = dtm.detection_id
-                    JOIN sqlite_db.tags t ON dtm.tag_id = t.tag_id
-                    WHERE {tag_conds}
-                )
-                GROUP BY image_id
-            )
-        """
+        acc: Dict[int, Tuple[Set[int], Set[str], float, float]] = {}
+        for img_id, tag_id, tag_name, tag_type in rows:
+            entry = acc.get(img_id)
+            if entry is None:
+                entry = (set(), set(), 0.0, 0.0)
+                acc[img_id] = entry
+            t_ids, t_names, np_hit, nc_hit = entry
+            t_ids.add(tag_id)
+            t_names.add(tag_name)
+            t_lower = (tag_name or "").lower()
+            if tag_type == "person_identity" and not t_lower.startswith("unknown_face"):
+                np_hit = 1.0
+            elif tag_type in ("character_name", "character") and not t_lower.startswith("unknown_character"):
+                nc_hit = 1.0
+            acc[img_id] = (t_ids, t_names, np_hit, nc_hit)
+
+        for img_id, (t_ids, t_names, np_hit, nc_hit) in acc.items():
+            tag_map[img_id] = (len(t_ids), sorted(t_names), np_hit, nc_hit)
+
+    # 3. Verbatim Keyword Matching (OCR / descriptions / tag names)
+    kw_map: Dict[int, int] = {}
+    if keywords and isinstance(con, sqlite3.Connection):
         kw_pats = [f"%{k}%" for k in keywords]
-        params.extend(kw_pats)
-        params.extend(kw_pats)
-    else:
-        kw_cte = "keyword_scores AS (SELECT NULL::INTEGER AS image_id, 0 AS kw_hits WHERE FALSE)"
+        desc_conds = " OR ".join(["LOWER(COALESCE(d.description, '')) LIKE ?"] * len(keywords))
+        tag_conds = " OR ".join(["LOWER(t.tag_name) LIKE ?"] * len(keywords))
 
-    # 4. Category Match CTE
-    if categories:
-        cat_ph = ", ".join(["?"] * len(categories))
-        cat_cte = f"""
-            cat_scores AS (
-                SELECT DISTINCT d.image_id, 1.0 AS cat_hit
-                FROM sqlite_db.detections d
-                WHERE LOWER(d.category) IN ({cat_ph})
+        rows = con.execute(
+            f"""
+            SELECT image_id, COUNT(*) AS kw_hits
+            FROM (
+                SELECT d.image_id
+                FROM detections d
+                WHERE d.description IS NOT NULL AND ({desc_conds})
+                UNION ALL
+                SELECT d.image_id
+                FROM detections d
+                JOIN detection_tag_mapping dtm ON d.detection_id = dtm.detection_id
+                JOIN tags t ON dtm.tag_id = t.tag_id
+                WHERE {tag_conds}
+                UNION ALL
+                SELECT itm.image_id
+                FROM image_tag_mapping itm
+                JOIN tags t ON itm.tag_id = t.tag_id
+                WHERE {tag_conds}
             )
-        """
-        params.extend(categories)
-    else:
-        cat_cte = "cat_scores AS (SELECT NULL::INTEGER AS image_id, 0.0::DOUBLE AS cat_hit WHERE FALSE)"
+            GROUP BY image_id
+            """,
+            kw_pats + kw_pats + kw_pats
+        ).fetchall()
+        for img_id, hits in rows:
+            kw_map[img_id] = int(hits)
 
-    # 5. Color Metadata Expression (evaluated once inside base_candidates CTE)
-    color_sql, color_params = build_color_match_sql(colors, alias="i")
-    params.extend(color_params)
+    # 4. Category Hits via indexed SQLite
+    cat_hits: Set[int] = set()
+    if categories and isinstance(con, sqlite3.Connection):
+        cat_ph = ", ".join(["?"] * len(categories))
+        rows = con.execute(
+            f"SELECT DISTINCT image_id FROM detections WHERE LOWER(category) IN ({cat_ph})",
+            categories
+        ).fetchall()
+        cat_hits = {r[0] for r in rows}
 
-    color_filter = "OR color_sim >= 0.50" if colors else ""
+    # 5. In-Memory Color Metadata Matching (< 1 ms)
+    color_map: Dict[int, float] = vector_index.compute_color_scores(colors) if colors else {}
 
-    sql = f"""
-        WITH {vec_cte},
-             {tag_cte},
-             {kw_cte},
-             {cat_cte},
-             base_candidates AS (
-                SELECT
-                    i.image_id,
-                    dir.dir_path,
-                    i.file_name,
-                    i.metadata,
-                    COALESCE(v.vector_sim, 0.0) AS raw_vec_sim,
-                    COALESCE(t.matched_tags, 0) AS matched_tags,
-                    COALESCE(t.tag_names, []) AS matched_tag_names,
-                    COALESCE(t.named_person_hit, 0.0) AS named_person_hit,
-                    COALESCE(t.named_char_hit, 0.0) AS named_char_hit,
-                    COALESCE(k.kw_hits, 0) AS kw_hits,
-                    {color_sql} AS color_sim,
-                    COALESCE(c.cat_hit, 0.0) AS cat_hit
-                FROM sqlite_db.images i
-                JOIN sqlite_db.directories dir ON i.dir_id = dir.dir_id
-                LEFT JOIN vector_scores v ON i.image_id = v.image_id
-                LEFT JOIN tag_scores t ON i.image_id = t.image_id
-                LEFT JOIN keyword_scores k ON i.image_id = k.image_id
-                LEFT JOIN cat_scores c ON i.image_id = c.image_id
-             )
-        SELECT *
-        FROM base_candidates
-        WHERE raw_vec_sim >= ?
-           OR matched_tags > 0
-           OR kw_hits > 0
-           {color_filter}
-        LIMIT ?;
-    """
-    params.extend([raw_sim_floor, candidate_limit * 3])
+    # Gather ALL candidate image_ids passing ANY gate (fixes unordered LIMIT truncation bug)
+    candidate_ids: Set[int] = set()
+    for iid, sim in vec_sim_map.items():
+        if sim >= raw_sim_floor:
+            candidate_ids.add(iid)
+    candidate_ids.update(tag_map.keys())
+    candidate_ids.update(kw_map.keys())
+    if colors:
+        for iid, c_sim in color_map.items():
+            if c_sim >= 0.50:
+                candidate_ids.add(iid)
+
+    if not candidate_ids:
+        return {}
 
     # Dynamic weight distribution using learned RankNet weights normalized over active signals
     w_vec = float(cm_w.get("text_vector_weight", 0.30)) if text_vectors else 0.0
@@ -222,25 +166,31 @@ def score_text_candidates(con: duckdb.DuckDBPyConnection,
         w_cat / total_w,
     )
 
-    # Named entity bonus scaled proportionally to the active signal sum
     w_named_person = float(person_w.get("named_identity_bonus", 0.35)) / total_w
     w_named_char = float(char_w.get("named_character_bonus", 0.32)) / total_w
-
     tag_norm_denom = float(max(1, min(len(tags), 3)))
-    results: Dict[int, Dict[str, Any]] = {}
+    kw_denom = float(max(1, len(keywords)))
 
-    for (
-        img_id, d_path, f_name, meta_raw, raw_vec,
-        t_cnt, t_names, named_p_hit, named_c_hit, kw_hits, col_sim, cat_hit
-    ) in con.execute(sql, params).fetchall():
+    results: List[Dict[str, Any]] = []
+    for img_id in candidate_ids:
+        img_info = vector_index.images.get(img_id)
+        if not img_info:
+            continue
+
+        raw_vec = float(vec_sim_map.get(img_id, 0.0))
+        t_cnt, t_names, named_p_hit, named_c_hit = tag_map.get(img_id, (0, [], 0.0, 0.0))
+        kw_hits = kw_map.get(img_id, 0)
+        col_sim = float(color_map.get(img_id, 0.0))
+        cat_hit = 1.0 if img_id in cat_hits else 0.0
+
         # Calibrate SigLIP 2 text-image cosine (0.04..0.16) into [0.0, 1.0]
-        norm_vec = max(0.0, min(1.0, (float(raw_vec) - 0.04) / 0.12)) if raw_vec > 0 else 0.0
+        norm_vec = max(0.0, min(1.0, (raw_vec - 0.04) / 0.12)) if raw_vec > 0 else 0.0
         norm_tag = min(1.0, float(t_cnt) / tag_norm_denom) if tags else 0.0
-        norm_kw = min(1.0, float(kw_hits) / float(max(1, len(keywords)))) if keywords else 0.0
-        norm_col = max(0.0, min(1.0, float(col_sim))) if colors else 0.0
-        norm_cat = 1.0 if cat_hit > 0 else 0.0
+        norm_kw = min(1.0, float(kw_hits) / kw_denom) if keywords else 0.0
+        norm_col = max(0.0, min(1.0, col_sim)) if colors else 0.0
+        norm_cat = cat_hit
 
-        named_bonus = (w_named_person * float(named_p_hit)) + (w_named_char * float(named_c_hit))
+        named_bonus = (w_named_person * named_p_hit) + (w_named_char * named_c_hit)
         raw_text_score = (
             (w_vec * norm_vec)
             + (w_tag * norm_tag)
@@ -265,21 +215,21 @@ def score_text_candidates(con: duckdb.DuckDBPyConnection,
         if named_p_hit > 0 or named_c_hit > 0:
             reasons.append("named_entity_match")
 
-        results[img_id] = {
+        results.append({
             "image_id": img_id,
-            "image_path": os.path.join(d_path, f_name),
-            "metadata": json.loads(meta_raw) if meta_raw else {},
+            "image_path": img_info["image_path"],
+            "metadata": img_info["metadata"],
             "text_score": round(text_score, 4),
             "rank_score": round(raw_text_score, 6),
             "text_details": {
-                "raw_vector_sim": round(float(raw_vec), 4),
+                "raw_vector_sim": round(raw_vec, 4),
                 "norm_vector_sim": round(norm_vec, 4),
-                "matched_tags": list(t_names),
+                "matched_tags": t_names,
                 "keyword_hits": int(kw_hits),
-                "color_sim": round(float(col_sim), 4)
+                "color_sim": round(col_sim, 4)
             },
             "match_reasons": reasons
-        }
+        })
 
-    top_items = sorted(results.values(), key=lambda x: x["rank_score"], reverse=True)[:candidate_limit]
-    return {item["image_id"]: item for item in top_items}
+    results.sort(key=lambda x: x["rank_score"], reverse=True)
+    return {item["image_id"]: item for item in results[:candidate_limit]}

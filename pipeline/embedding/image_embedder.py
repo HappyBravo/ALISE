@@ -109,7 +109,7 @@ class ImageEmbedder:
             with Image.open(image_input) as img:
                 return img.convert("RGB")
         if isinstance(image_input, Image.Image):
-            return image_input.convert("RGB")
+            return image_input if image_input.mode == "RGB" else image_input.convert("RGB")
         raise TypeError("Expected file path (str) or PIL.Image.Image.")
 
     def embed_image(self,
@@ -127,11 +127,12 @@ class ImageEmbedder:
             rgb_img = self._to_rgb_pil(image_input)
             batch_imgs = [rgb_img, ImageOps.mirror(rgb_img)] if include_mirror else [rgb_img]
 
-            inputs = self.processor(images=batch_imgs, return_tensors="pt").to(self.device)
+            inputs = self.processor(images=batch_imgs, return_tensors="pt")
+            inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
             if self.dtype == torch.float16 and "pixel_values" in inputs:
                 inputs["pixel_values"] = inputs["pixel_values"].to(torch.float16)
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 features = self.model.get_image_features(**inputs)
                 if not isinstance(features, torch.Tensor):
                     features = features.pooler_output
@@ -151,27 +152,35 @@ class ImageEmbedder:
 
     def embed_images_batch(self,
                            images: List[Union[str, Image.Image]],
-                           batch_size: int = 8) -> List[List[float]]:
-        """Batch-embeds multiple crops efficiently while keeping peak VRAM bounded."""
+                           batch_size: int = 16,
+                           include_mirror: bool = False) -> List[List[float]]:
+        """Batch-embeds multiple images or crops efficiently while keeping peak VRAM bounded."""
         if self.model is None or self.processor is None:
             raise RuntimeError("ImageEmbedder is not loaded. Call load_model() first.")
         if not images:
             return []
 
+        if include_mirror:
+            return [self.embed_image(im, include_mirror=True) for im in images]
+
         all_vectors: List[List[float]] = []
         try:
             for start in range(0, len(images), batch_size):
-                chunk = [self._to_rgb_pil(im) for im in images[start:start + batch_size]]
-                inputs = self.processor(images=chunk, return_tensors="pt").to(self.device)
+                chunk_raw = images[start:start + batch_size]
+                chunk = [self._to_rgb_pil(im) for im in chunk_raw]
+                inputs = self.processor(images=chunk, return_tensors="pt")
+                inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
                 if self.dtype == torch.float16 and "pixel_values" in inputs:
                     inputs["pixel_values"] = inputs["pixel_values"].to(torch.float16)
 
-                with torch.no_grad():
+                with torch.inference_mode():
                     features = self.model.get_image_features(**inputs)
                     if not isinstance(features, torch.Tensor):
                         features = features.pooler_output
                     features = F.normalize(features.float(), p=2, dim=-1)
                     all_vectors.extend(features.cpu().tolist())
+
+                del inputs, features, chunk
 
             return all_vectors
 
@@ -193,9 +202,10 @@ class ImageEmbedder:
                 max_length=64,
                 truncation=True,
                 return_tensors="pt"
-            ).to(self.device)
+            )
+            inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 features = self.model.get_text_features(**inputs)
                 if not isinstance(features, torch.Tensor):
                     features = features.pooler_output

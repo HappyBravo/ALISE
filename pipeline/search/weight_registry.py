@@ -1,6 +1,7 @@
 import os
 import copy
 import json
+import time
 import logging
 import threading
 from pathlib import Path
@@ -66,30 +67,43 @@ class WeightRegistry:
     whenever the file's modification time changes on disk.
     """
 
-    def __init__(self, weights_path: Optional[str] = None):
+    def __init__(self, weights_path: Optional[str] = None, check_interval_sec: float = 1.0):
         project_root = Path(__file__).resolve().parents[2]
         default_path = project_root / "configs" / "scoring_weights.json"
         self.weights_path = str(Path(weights_path)) if weights_path else str(default_path)
+        self.check_interval_sec = max(0.0, float(check_interval_sec))
 
         self._lock = threading.Lock()
         self._cached_mtime: Optional[float] = None
+        self._last_check_ts: float = 0.0
         self._config: Dict[str, Any] = copy.deepcopy(DEFAULT_SCORING_CONFIG)
         self.reload_if_changed(force=True)
 
     def reload_if_changed(self, force: bool = False) -> bool:
-        if not self.weights_path or not os.path.exists(self.weights_path):
+        if not self.weights_path:
+            return False
+
+        now = time.monotonic()
+        if not force and (now - self._last_check_ts) < self.check_interval_sec:
+            return False
+
+        if not os.path.exists(self.weights_path):
+            self._last_check_ts = now
             return False
 
         try:
             current_mtime = os.path.getmtime(self.weights_path)
         except OSError:
+            self._last_check_ts = now
             return False
 
         if not force and self._cached_mtime == current_mtime:
+            self._last_check_ts = now
             return False
 
         with self._lock:
             if not force and self._cached_mtime == current_mtime:
+                self._last_check_ts = now
                 return False
             try:
                 with open(self.weights_path, "r", encoding="utf-8") as f:
@@ -107,11 +121,13 @@ class WeightRegistry:
 
                 self._config = merged
                 self._cached_mtime = current_mtime
+                self._last_check_ts = now
                 logger.info(
                     f"Loaded scoring weights (version={merged['version']}) from {self.weights_path}"
                 )
                 return True
             except Exception as exc:
+                self._last_check_ts = now
                 logger.warning(
                     f"Could not reload {self.weights_path} ({exc}); keeping previous weights."
                 )
