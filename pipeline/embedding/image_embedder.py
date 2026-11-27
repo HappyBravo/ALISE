@@ -66,17 +66,44 @@ class ImageEmbedder:
             return True
 
     def load_model(self) -> None:
-        """Loads SigLIP 2 processor and model weights."""
+        """Loads SigLIP 2 processor and model weights directly in target dtype."""
         try:
-            self.processor = AutoProcessor.from_pretrained(
-                self.model_id,
-                cache_dir=self.hf_cache_dir
-            )
-            self.model = AutoModel.from_pretrained(
-                self.model_id,
-                cache_dir=self.hf_cache_dir,
-                dtype=self.dtype
-            ).to(self.device).eval()
+            try:
+                self.processor = AutoProcessor.from_pretrained(
+                    self.model_id,
+                    cache_dir=self.hf_cache_dir,
+                    local_files_only=True
+                )
+            except Exception:
+                self.processor = AutoProcessor.from_pretrained(
+                    self.model_id,
+                    cache_dir=self.hf_cache_dir
+                )
+
+            # Loads SigLIP 2 directly in float16 with 
+            # low_cpu_mem_usage=True, 
+            # torch_dtype=self.dtype, and 
+            # local_files_only=True (with fallback)
+            # so it avoids a 3.5 GB CPU RAM spike.
+
+            load_kwargs = {
+                "cache_dir": self.hf_cache_dir,
+                "torch_dtype": self.dtype,
+                "low_cpu_mem_usage": True,
+            }
+            try:
+                model = AutoModel.from_pretrained(
+                    self.model_id,
+                    local_files_only=True,
+                    **load_kwargs
+                )
+            except Exception:
+                model = AutoModel.from_pretrained(
+                    self.model_id,
+                    **load_kwargs
+                )
+
+            self.model = model.to(self.device).eval()
             logger.info("ImageEmbedder loaded successfully.")
         except Exception as e:
             logger.error(f"Failed to load ImageEmbedder ({self.model_id}): {e}")
@@ -84,7 +111,7 @@ class ImageEmbedder:
             raise e
 
     def release_vram(self) -> None:
-        """Unloads model weights and clears CUDA cache."""
+        """Unloads model weights and clears CUDA cache safely on Windows & Linux."""
         try:
             logger.info("Releasing ImageEmbedder VRAM...")
             if hasattr(self, "model") and self.model is not None:
@@ -97,7 +124,6 @@ class ImageEmbedder:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
             logger.info("ImageEmbedder VRAM release complete.")
         except Exception as e:
             logger.error(f"Error releasing ImageEmbedder VRAM: {e}")

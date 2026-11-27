@@ -22,6 +22,7 @@ from pipeline.stage_2.character.stage2_character import CharacterPipeline
 from pipeline.stage_2.universal.stage2_universal import UniversalPipeline
 from pipeline.search import SearchEngine
 from pipeline.search.weight_registry import WeightRegistry
+from pipeline.search.query_router import route_query
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -146,6 +147,11 @@ class ALICE_Orchestrator:
     def _on_idle_timeout(self) -> None:
         logger.info(f"[WarmCache] Idle for {self.warm_cache_ttl_sec:.0f}s — releasing cached search models.")
         self.release_warm_cache()
+
+    def has_warm_cache(self) -> bool:
+        """Returns True if any lightweight search model is currently held in the warm cache."""
+        with self._warm_lock:
+            return (self._warm_qwen_text is not None) or (self._warm_embedder is not None)
 
     def release_warm_cache(self,
                            release_qwen: bool = True,
@@ -906,6 +912,82 @@ class ALICE_Orchestrator:
 
         return all_ingested_detections
 
+    def ingest_files(self,
+                     file_paths: List[str],
+                     crop_dir: str = "",
+                     annotation_dir: str = "",
+                     face_crop_dir: str = "",
+                     confidence_threshold: float = 0.22,
+                     foreground_threshold: float = 0.15,
+                     visualize: bool = False,
+                     bbox_merge_threshold: float = 0.25,
+                     bbox_merge_metric: str = "IOS",
+                     max_detections_per_image: int = 12,
+                     max_universal_crops_per_image: int = 6,
+                     batch_size: int = 25,
+                     verbose: bool = False) -> List[Dict[str, Any]]:
+        """
+        Ingests an explicit list of image file paths in incremental chunks (`batch_size`).
+        Safe to invoke from background AutoIngestService even when orchestrator runs in search mode.
+        """
+        if not file_paths:
+            return []
+
+        if visualize:
+            if crop_dir:
+                os.makedirs(crop_dir, exist_ok=True)
+            if annotation_dir:
+                os.makedirs(annotation_dir, exist_ok=True)
+            if face_crop_dir:
+                os.makedirs(face_crop_dir, exist_ok=True)
+
+        existing_files = [
+            os.path.abspath(p) for p in file_paths
+            if os.path.isfile(p) and p.lower().endswith(('.jpg', '.jpeg', '.png'))
+        ]
+        if not existing_files:
+            return []
+
+        pending_items, skipped_count = OWLv2Pipeline.filter_unprocessed_files(self.db_path, existing_files)
+        logger.info(
+            f"[AutoIngest] File batch check: {len(existing_files)} candidate(s) | "
+            f"{skipped_count} skipped | {len(pending_items)} to ingest"
+        )
+        if not pending_items:
+            return []
+
+        # Ensure warm text-search models are evicted before heavy ingestion begins
+        self.release_warm_cache()
+
+        chunk_size = max(1, int(batch_size))
+        total_chunks = (len(pending_items) + chunk_size - 1) // chunk_size
+        all_ingested_detections: List[Dict[str, Any]] = []
+
+        for chunk_idx in range(total_chunks):
+            chunk = pending_items[chunk_idx * chunk_size:(chunk_idx + 1) * chunk_size]
+            chunk_paths = [p for p, _ in chunk]
+            chunk_hashes = {p: h for p, h in chunk}
+
+            payload = self._execute_pipeline(
+                image_paths=chunk_paths,
+                store_in_db=True,
+                file_hash_map=chunk_hashes,
+                confidence_threshold=confidence_threshold,
+                foreground_threshold=foreground_threshold,
+                visualize=visualize,
+                bbox_merge_threshold=bbox_merge_threshold,
+                bbox_merge_metric=bbox_merge_metric,
+                max_detections_per_image=max_detections_per_image,
+                max_universal_crops_per_image=max_universal_crops_per_image,
+                crop_dir=crop_dir,
+                annotation_dir=annotation_dir,
+                face_crop_dir=face_crop_dir,
+                verbose=verbose
+            )
+            all_ingested_detections.extend(payload["detections"])
+
+        return all_ingested_detections
+
     def multimodal_search(self,
                           query_image_path: Optional[str] = None,
                           text_query: Optional[str] = None,
@@ -931,6 +1013,38 @@ class ALICE_Orchestrator:
             raise ValueError("Provide at least one of query_image_path or text_query.")
         if has_image and not os.path.exists(query_image_path):
             raise FileNotFoundError(f"Query image not found: {query_image_path}")
+
+        # 1. Fast Query Router (Chitchat & Metadata-Only Bypass — 0 ms GPU)
+        hard_filters: Optional[Dict[str, Any]] = None
+        effective_text: Optional[str] = text_query.strip() if has_text else None
+
+        if has_text:
+            route = route_query(effective_text, has_image=has_image)
+
+            if route.route_type == "chitchat":
+                logger.info(f"[QueryRouter] Chitchat intercepted ({route.chitchat_category}): '{effective_text}'")
+                return {
+                    "search_mode": "chitchat",
+                    "query_image": None,
+                    "text_query": effective_text,
+                    "bot_response": route.bot_response,
+                    "query_analysis": {"chitchat_category": route.chitchat_category},
+                    "total_matches": 0,
+                    "matches": [],
+                }
+
+            if route.route_type == "metadata_only":
+                logger.info(f"[QueryRouter] Pure metadata fast-path: filters={route.filters}")
+                return self.search_engine.search_by_metadata(
+                    filters=route.filters,
+                    top_k=top_k,
+                    text_query=effective_text,
+                )
+
+            effective_text = route.cleaned_query or None
+            if route.has_hard_geometry_filters:
+                hard_filters = route.filters
+                logger.info(f"[QueryRouter] Cleaned query='{effective_text}' | hard_filters={hard_filters}")
 
         try:
             _check_cancelled(cancel_event, "multimodal_search:start")

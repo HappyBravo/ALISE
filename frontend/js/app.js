@@ -424,13 +424,47 @@ document.addEventListener('DOMContentLoaded', () => {
        3. SEARCH EXECUTION LOGIC (Stage 2)
        ========================================================================== */
 
-    function renderMasonryItems(items) {
+    function renderMasonryItems(items, botMessage = null) {
         masonryGrid.innerHTML = '';
 
-        if (!items.length) {
-            masonryGrid.innerHTML = '<p style="text-align: center; color: var(--text-secondary);">No matching images found.</p>';
+        if (botMessage) {
+            masonryGrid.dataset.isMessage = 'true';
+            const p = document.createElement('p');
+            p.style.cssText = [
+                'column-span: all',
+                'break-inside: avoid',
+                'width: 100%',
+                'max-width: 520px',
+                'margin: auto',
+                'padding: 32px 20px',
+                'text-align: center',
+                'line-height: 1.6',
+                'color: var(--text-primary)',
+                'font-size: 1.05rem',
+            ].join('; ');
+            p.textContent = botMessage;
+            masonryGrid.appendChild(p);
             return;
         }
+
+        if (!items.length) {
+            masonryGrid.dataset.isMessage = 'true';
+            const p = document.createElement('p');
+            p.style.cssText = [
+                'column-span: all',
+                'break-inside: avoid',
+                'width: 100%',
+                'margin: auto',
+                'padding: 32px 20px',
+                'text-align: center',
+                'color: var(--text-secondary)',
+            ].join('; ');
+            p.textContent = 'No matching images found.';
+            masonryGrid.appendChild(p);
+            return;
+        }
+
+        masonryGrid.dataset.isMessage = 'false';
 
         const fragment = document.createDocumentFragment();
 
@@ -482,7 +516,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 searchBox.classList.remove('input-error');
                 dropZone.classList.remove('input-error');
             }, 500);
-            return;
+            return; 
         }
 
         // Lock inputs & parameters during active search
@@ -524,7 +558,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             cancelBtn.style.display = 'none';
             clearAllBtn.style.display = 'block';
-            masonryGrid.style.display = 'block';
+            
+            const isMsg = masonryGrid.dataset.isMessage === 'true';
+            masonryGrid.style.display = isMsg ? 'flex' : 'block';
+            masonryGrid.style.alignItems = isMsg ? 'center' : '';
+            masonryGrid.style.justifyContent = isMsg ? 'center' : '';
 
             lastSearchQuery = searchBox.value.trim().toLowerCase();
             lastImageName = fileInput.files.length > 0 ? fileInput.files[0].name : "";
@@ -585,7 +623,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             const data = await response.json();
-            renderMasonryItems(data.results || []);
+            renderMasonryItems(data.results || [], data.bot_response || null);
             finishSearchUI();
         } catch (err) {
             if (err.name === 'AbortError') {

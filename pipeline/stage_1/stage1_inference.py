@@ -213,7 +213,8 @@ class OWLv2Pipeline:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
+                # Removed torch.cuda.ipc_collect() from release_vram() to prevent Windows CUDA context stalls between sequential stages.
+
             logger.info("Stage 1 VRAM release complete.")
         except Exception as e:
             logger.error(f"Error releasing VRAM: {e}")

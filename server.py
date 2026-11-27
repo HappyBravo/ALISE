@@ -3,11 +3,13 @@ import json
 import os
 import random
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import dotenv_values
@@ -20,10 +22,13 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from stage_orchestrator import ALICE_Orchestrator
+from auto_ingest import AutoIngestService
 from curation_router import router as curation_router
 from pipeline.search.db_helpers import get_db_file_signature
+from pipeline.search.query_router import route_query
 
 # --- Paths & Config ---
+PROJECT_ROOT = Path(__file__).resolve().parent
 config = dotenv_values(".env")
 db_dir = config.get("DB_DIR", "./databases")
 DB_PATH = os.path.join(db_dir, "image_pipeline.db")
@@ -38,12 +43,13 @@ CATEGORY_MAPPING_PATH = config.get("CATEGORY_MAPPING_PATH") or "category_mapping
 HF_CACHE_DIR = config.get("HF_CUSTOM_CACHE") or "models_cache"
 FACE_CROP_DIR = config.get("FACE_CROP_DIR") or os.path.join(CROP_DIR, "faces")
 SCORING_WEIGHTS_PATH = config.get("SCORING_WEIGHTS_PATH") or os.path.join("configs", "scoring_weights.json")
+WATCH_CONFIG_PATH = config.get("WATCH_CONFIG_PATH") or str(PROJECT_ROOT / "watch_config.json")
 
 DEBUG_SEARCH = (config.get("DEBUG_SEARCH", "true") or "true").lower() == "true"
 DEBUG_JSON_PATH = config.get("DEBUG_JSON_PATH", "search_debug.json")
 
 BG_DIR = "frontend/backgrounds"
-TEMP_UPLOAD_DIR = "temp_uploads"
+TEMP_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "alice_temp_uploads")
 THUMB_CACHE_DIR = os.path.join(TEMP_UPLOAD_DIR, "_thumbs")
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
@@ -51,9 +57,11 @@ os.makedirs(BG_DIR, exist_ok=True)
 os.makedirs(TEMP_UPLOAD_DIR, exist_ok=True)
 os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
 
-# --- Concurrency, Cancellation & Lightweight Caches ---
+# --- Concurrency, Search Priority & Lightweight Caches ---
 inference_lock = asyncio.Lock()
 active_searches: dict[str, dict] = {}
+pending_search_count: int = 0
+last_search_ts: float = 0.0
 
 
 class _BoundedTTLCache:
@@ -119,15 +127,39 @@ async def lifespan(app: FastAPI):
     )
     app.state.orchestrator = orchestrator
 
-    # Warm up compact float16 VectorIndex in background so the first search is instant
+    def _on_auto_ingest_db_mutated(mutated_ids: List[int]) -> None:
+        text_search_cache.clear()
+        media_path_cache.clear()
+        try:
+            orchestrator.search_engine.vector_index.ensure_fresh()
+        except Exception as exc:
+            print(f"[WARN] VectorIndex refresh after auto-ingest failed: {exc}")
+
+    auto_ingest_service = AutoIngestService(
+        orchestrator=orchestrator,
+        project_root=PROJECT_ROOT,
+        config_path=Path(WATCH_CONFIG_PATH),
+        inference_lock=inference_lock,
+        is_search_busy_cb=lambda: (pending_search_count > 0) or bool(active_searches),
+        last_search_ts_cb=lambda: last_search_ts,
+        on_db_mutated_cb=_on_auto_ingest_db_mutated,
+        crop_dir=CROP_DIR,
+        annotation_dir=ANNOTATION_DIR,
+        face_crop_dir=FACE_CROP_DIR,
+    )
+    app.state.auto_ingest = auto_ingest_service
+    auto_ingest_service.start()
+
     warmup_task = asyncio.create_task(asyncio.to_thread(orchestrator.search_engine.warmup))
     try:
         yield
     finally:
         warmup_task.cancel()
+        await auto_ingest_service.stop()
         for entry in active_searches.values():
             entry["cancel_event"].set()
             entry["task"].cancel()
+        orchestrator.release_warm_cache()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -209,7 +241,6 @@ def print_search_results(
 
 def _get_db_connection(read_only: bool = False) -> sqlite3.Connection:
     if read_only and os.path.isfile(DB_PATH):
-        from pathlib import Path
         ro_uri = f"{Path(DB_PATH).resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(ro_uri, uri=True, timeout=15.0)
         conn.execute("PRAGMA query_only = ON;")
@@ -223,7 +254,6 @@ def _get_face_db_connection(read_only: bool = False) -> Optional[sqlite3.Connect
     if not os.path.isfile(FACE_DB_PATH):
         return None
     if read_only:
-        from pathlib import Path
         ro_uri = f"{Path(FACE_DB_PATH).resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(ro_uri, uri=True, timeout=15.0)
         conn.execute("PRAGMA query_only = ON;")
@@ -410,7 +440,10 @@ def fetch_images_ui_metadata_batch(image_ids: List[int]) -> Dict[int, Dict[str, 
             matched = set()
             for t_name, t_type in source:
                 if mode == "general":
-                    if t_type not in ("character_name", "person_identity"):
+                    if t_type not in ("character_name", "character", "person_identity"):
+                        matched.add(t_name)
+                elif mode == "character_name":
+                    if t_type in ("character_name", "character"):
                         matched.add(t_name)
                 elif t_type == mode:
                     matched.add(t_name)
@@ -599,7 +632,7 @@ def update_image_metadata_db(
             image_id=image_id,
             names=tags,
             tag_type="user",
-            clear_clause="(tag_type IS NULL OR tag_type NOT IN ('character_name', 'person_identity'))",
+            clear_clause="(tag_type IS NULL OR tag_type NOT IN ('character_name', 'character', 'person_identity'))",
             clear_params=(),
         )
 
@@ -608,8 +641,8 @@ def update_image_metadata_db(
             image_id=image_id,
             names=characters,
             tag_type="character_name",
-            clear_clause="tag_type = ?",
-            clear_params=("character_name",),
+            clear_clause="tag_type IN ('character_name', 'character')",
+            clear_params=(),
         )
 
         updated_identities = _rename_face_identities_in_vault(
@@ -678,6 +711,34 @@ async def get_active_weights(request: Request):
     return JSONResponse(orchestrator.weight_registry.get_config())
 
 
+# --- Auto-Ingest Monitoring & Control Endpoints ---
+@app.get("/api/auto-ingest/status")
+async def auto_ingest_status(request: Request):
+    service: AutoIngestService = request.app.state.auto_ingest
+    return JSONResponse(service.get_status())
+
+
+@app.post("/api/auto-ingest/scan")
+async def auto_ingest_trigger_scan(request: Request):
+    service: AutoIngestService = request.app.state.auto_ingest
+    service.trigger_scan_now()
+    return JSONResponse({"status": "scan_triggered"})
+
+
+@app.post("/api/auto-ingest/pause")
+async def auto_ingest_pause(request: Request):
+    service: AutoIngestService = request.app.state.auto_ingest
+    service.pause()
+    return JSONResponse({"status": "paused"})
+
+
+@app.post("/api/auto-ingest/resume")
+async def auto_ingest_resume(request: Request):
+    service: AutoIngestService = request.app.state.auto_ingest
+    service.resume()
+    return JSONResponse({"status": "resumed"})
+
+
 @app.get("/api/media/{image_id}")
 async def serve_image(
     image_id: int,
@@ -712,6 +773,8 @@ async def search_endpoint(
     text_weight: Optional[float] = Form(None),
     image: UploadFile | None = File(None),
 ):
+    global pending_search_count, last_search_ts
+
     clean_query = query.strip()
     if not clean_query and image is None:
         raise HTTPException(status_code=400, detail="Provide a text query or an image.")
@@ -726,10 +789,21 @@ async def search_endpoint(
     }
 
     orchestrator: ALICE_Orchestrator = request.app.state.orchestrator
+    last_search_ts = time.monotonic()
 
     # Fast cache hit for repeated Text-Only searches (auto-invalidated on DB/weights change)
     text_cache_key = None
     if image is None and clean_query:
+        pre_route = route_query(clean_query, has_image=False)
+        if pre_route.route_type == "chitchat":
+            return {
+                "search_mode": "chitchat",
+                "bot_response": pre_route.bot_response,
+                "weights_version": "router",
+                "total_matches": 0,
+                "results": [],
+            }
+        
         db_sig = get_db_file_signature(DB_PATH)
         weights_ver = str(orchestrator.weight_registry.get_config().get("version", "default"))
         text_cache_key = (
@@ -753,6 +827,7 @@ async def search_endpoint(
             f.write(await image.read())
 
     cancel_event = threading.Event()
+    pending_search_count += 1
 
     def _sync_search() -> dict:
         try:
@@ -807,6 +882,7 @@ async def search_endpoint(
 
             response_payload = {
                 "search_mode": str(raw_output.get("search_mode") or ""),
+                "bot_response": raw_output.get("bot_response"),
                 "weights_version": str((raw_output.get("query_analysis") or {}).get("weights_version", "default")),
                 "total_matches": int(raw_output.get("total_matches", len(formatted_results))),
                 "results": formatted_results,
@@ -860,6 +936,8 @@ async def search_endpoint(
         cancel_event.set()
         raise HTTPException(status_code=499, detail="Search cancelled.")
     finally:
+        pending_search_count = max(0, pending_search_count - 1)
+        last_search_ts = time.monotonic()
         active_searches.pop(search_id, None)
 
 
@@ -887,10 +965,12 @@ async def update_image_endpoint(image_id: int, payload: MetadataUpdate):
 
 
 if __name__ == "__main__":
+    enable_reload = (config.get("UVICORN_RELOAD", "false") or "false").lower() == "true"
     uvicorn.run(
         "server:app",
         host="127.0.0.1",
         port=8000,
-        reload=True,
-        reload_excludes=["temp_uploads/*", "databases/*", "configs/*", "*.db*", "*.npz", "search_debug.json"],
+        reload=enable_reload,
+        reload_includes=["*.py"] if enable_reload else None,
+        reload_excludes=["databases/*", "configs/*", "models_cache/*", "models/*", "images/*", "*.db*", "*.npz", "search_debug.json"],
     )

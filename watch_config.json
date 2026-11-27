@@ -1,0 +1,33 @@
+{
+  "enabled": true,
+  "watched_folders": [
+    "images"
+  ],
+  "recursive": false,
+  "allowed_extensions": [".jpg", ".jpeg", ".png"],
+  "scan_interval_sec": 10,
+  "file_stability_sec": 3,
+  "batch_size": 15,
+  "resources": {
+    "min_free_vram_mb": 3500,
+    "min_free_ram_mb": 3000,
+    "max_cpu_percent": 75.0,
+    "min_user_idle_sec": 20.0,
+    "retry_interval_sec": 15
+  },
+  "ingestion": {
+    "confidence_threshold": 0.22,
+    "foreground_threshold": 0.15,
+    "bbox_merge_threshold": 0.25,
+    "bbox_merge_metric": "IOS",
+    "max_detections_per_image": 12,
+    "max_universal_crops_per_image": 6,
+    "visualize": false
+  },
+  "deletion": {
+    "delete_missing_from_db": true,
+    "clean_face_vault": true,
+    "clean_orphan_unknown_tags": true,
+    "safety_skip_if_root_missing": true
+  }
+}

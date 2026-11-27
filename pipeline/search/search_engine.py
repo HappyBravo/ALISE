@@ -7,6 +7,7 @@ from .db_helpers import VectorIndex, connect_sqlite_readonly
 from .visual_search import score_visual_candidates
 from .text_search import score_text_candidates
 from .weight_registry import WeightRegistry
+from .query_router import run_metadata_only_search, apply_hard_filters_to_matches
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,20 @@ class SearchEngine:
         """Pre-loads or builds the compact float16 VectorIndex (ideal during server startup)."""
         if self.db_path and os.path.exists(self.db_path):
             self.vector_index.ensure_fresh()
+    
+    def search_by_metadata(self,
+                           filters: Dict[str, Any],
+                           top_k: int = 12,
+                           text_query: Optional[str] = None) -> Dict[str, Any]:
+        """Instant RAM-only search for filter-only queries (color, orientation, device, resolution)."""
+        if not self.db_path or not os.path.exists(self.db_path):
+            raise FileNotFoundError(f"Main SQLite database not found: {self.db_path}")
+        return run_metadata_only_search(
+            vector_index=self.vector_index,
+            filters=filters,
+            top_k=top_k,
+            text_query=text_query,
+        )
 
     def search(self,
                extracted: Dict[str, Any],
@@ -41,7 +56,8 @@ class SearchEngine:
                image_weight: Optional[float] = None,
                text_weight: Optional[float] = None,
                raw_visual_sim_floor: float = 0.50,
-               raw_text_sim_floor: float = 0.06) -> Dict[str, Any]:
+               raw_text_sim_floor: float = 0.06,
+               hard_filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not self.db_path or not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Main SQLite database not found: {self.db_path}")
 
@@ -65,7 +81,7 @@ class SearchEngine:
         has_text = bool(text_query and text_query.strip())
         search_mode = "hybrid" if (has_image and has_text) else ("image" if has_image else "text")
 
-        candidate_pool_limit = max(top_k * 4, 40)
+        candidate_pool_limit = max(top_k * (8 if hard_filters else 4), 80 if hard_filters else 40)
 
         con = connect_sqlite_readonly(self.db_path)
         try:
@@ -125,6 +141,11 @@ class SearchEngine:
                     require_text_match=require_text_match,
                     min_score=min_score,
                     weights_cfg=cfg,
+                )
+            
+            if hard_filters:
+                ranked_matches = apply_hard_filters_to_matches(
+                    ranked_matches, self.vector_index, hard_filters
                 )
 
             final_matches = ranked_matches[:top_k]
