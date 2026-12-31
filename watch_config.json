@@ -16,7 +16,7 @@
     "retry_interval_sec": 15
   },
   "ingestion": {
-    "confidence_threshold": 0.22,
+    "confidence_threshold": 0.20,
     "foreground_threshold": 0.15,
     "bbox_merge_threshold": 0.25,
     "bbox_merge_metric": "IOS",

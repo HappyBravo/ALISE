@@ -17,3 +17,5 @@ training/*/*.json
 ***.zip
 ***backup***
 temp_uploads/
+*project_report/
+generate_appendex*
