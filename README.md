@@ -57,6 +57,10 @@ Images are processed in incremental batches (default 15–50 images) with SHA-25
 ---
 
 ## Project Directory Structure
+<details>
+<summary>
+File Tree 
+</summary>
 
 ```text
 ALISE/
@@ -121,8 +125,13 @@ ALISE/
 ├── stage_orchestrator.py             # Standalone backend CLI orchestrator
 └── watch_config.json                 # Hot-reloaded watcher folder & resource thresholds
 ``` 
+<br>
+</details>
+
+---
 
 # Quick Start & Execution Modes
+
 1. Environment Configuration (`.env`) Generate a persistent Fernet encryption key once:
 
     ```bash
@@ -150,13 +159,14 @@ ALISE/
 
 3. Choose Your Execution Mode
 
-```csv
-Mode,Command,Description
-Full Application (UI + API + Watcher),python server.py,"Starts FastAPI on http://127.0.0.1:8000 (Main Search UI at /, Curation UI at /curation), warms up the float16 VectorIndex, and launches the background AutoIngestService."
-Backend Pipeline CLI Only,python stage_orchestrator.py,"Runs headless directory ingestion or CLI search (ingest, image_search, text_search, hybrid_search via RUN_MODE in __main__)."
-Background Watcher Daemon Only,python auto_ingest.py,Runs the standalone resource-gated folder watcher without starting the web server. Protected by .auto_ingest.lock so duplicate instances never collide with server.py.
-Retrain Ranking Weights,python training/build_training_datasets.pypython training/train_alice_ranker.py --epochs 1000,"Generates stratified splits, computes cached 14-D pair features, trains ALICERankNet, and hot-swaps configs/scoring_weights.json."
-```
+
+| **Mode** | **Command** | **Description** |
+|---|---|---|
+| Full Application (UI + API + Watcher) | `python server.py` | Starts FastAPI on `http://127.0.0.1:8000` (Main Search UI at `/`, Curation UI at `/curation`), warms up the float16 VectorIndex, and launches the background AutoIngestService. |
+| Backend Pipeline CLI Only | `python stage_orchestrator.py` | Runs headless directory ingestion or CLI search (`ingest`, `image_search`, `text_search`, `hybrid_search` via `RUN_MODE` in `__main__`). |
+| Background Watcher Daemon Only | `python auto_ingest.py` | Runs the standalone resource-gated folder watcher without starting the web server. Protected by `.auto_ingest.lock` so duplicate instances never collide with `server.py`. |
+| Retrain Ranking Weights | `python training/build_training_datasets.py`<br>`python training/train_alice_ranker.py --epochs 1000` | Generates stratified splits, computes cached 14-D pair features, trains ALICERankNet, and hot-swaps `configs/scoring_weights.json`. |
+
 
 # Key REST API Endpoints
 - Search & Media: `POST /api/search`, `POST /api/search/cancel/{search_id}`, `GET /api/media/{image_id}?thumb=1`, `PATCH /api/images/{image_id}`, `GET /api/weights`, `GET /api/random-bg`
